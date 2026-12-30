@@ -1,10 +1,14 @@
 # TernSeal 燕鸥封签
 
-[Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[局域网配对](docs/LAN.md)　[性能报告](docs/PERFORMANCE.md)
+[Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[路线图](docs/ROADMAP.md)　[局域网配对](docs/LAN.md)　[性能报告](docs/PERFORMANCE.md)
 
 TernSeal 是一个用 Go 编写的请求与响应协议实现。写入后突然断网，客户端可以用 `CHECK` 查回原始回执。如果决定放弃，`SEAL` 会返回已提交的结果，或阻止尚未执行的请求在稍后生效。
 
 它实现 [Tern/1 Draft 01](docs/Tern-1-draft-01.md) 的六个方法，使用 QUIC v1 和 TLS 1.3 双向证书验证。TernSeal 是项目名，协议标识保留 `tern/1-d01`。两端各自维护持久状态，服务端使用 bbolt 将资源与回执写入同一事务。
+
+## 发展方向
+
+TernSeal 优先解决 AI Agent 在工作流重启后重复提交工具调用的问题。1.0 聚焦可靠请求、事务回执、断线恢复和性能优化。1.1 规划双向通信与任务进度订阅，2.0 规划流式传输、集群、多语言 SDK 和网关。各阶段的验收条件见[路线图](docs/ROADMAP.md)。当前仍是协议草案。
 
 ## 性能实测
 
