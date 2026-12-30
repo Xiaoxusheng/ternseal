@@ -46,7 +46,10 @@ const usage = `ternseal [options] command [args]
   list                   show local ticket states
 Options must precede the command.`
 
-type options struct{ dir, addr, match, format, input, role string }
+type options struct {
+	dir, addr, match, format, input, role string
+	groupCommit                           bool
+}
 
 func main() {
 	var o options
@@ -55,6 +58,7 @@ func main() {
 	flag.StringVar(&o.match, "match", "", "expected version in hex, or new for create-only PUT")
 	flag.StringVar(&o.format, "format", "", "text, json, bytes (default text for PUT, json for CALL)")
 	flag.StringVar(&o.input, "file", "", "read body from file instead of DATA")
+	flag.BoolVar(&o.groupCommit, "group-commit", false, "serve: commit queued operations in one synchronous transaction")
 	flag.Usage = func() { fmt.Fprintln(os.Stderr, usage); flag.PrintDefaults() }
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -71,6 +75,9 @@ func run(ctx context.Context, o options, args []string) error {
 		args = []string{"demo"}
 	}
 	cmd, args := args[0], args[1:]
+	if o.groupCommit && cmd != "serve" {
+		return errors.New("-group-commit only supports serve")
+	}
 	if o.match != "" && cmd != "put" && cmd != "delete" {
 		return errors.New("-match only supports put/delete")
 	}
@@ -330,7 +337,7 @@ func dial(ctx context.Context, o options) (*tern.Client, error) {
 	return tern.Dial(ctx, o.addr, cfg)
 }
 
-func openStore(dir, role string) (*store.Store, error) {
+func openStore(dir, role string, groupCommit bool) (*store.Store, error) {
 	service, tenant, principal := "local-tern-demo", "demo", localpki.ClientName
 	if role == "server" {
 		fp, err := lanpki.Fingerprint(filepath.Join(dir, "server.crt"))
@@ -340,7 +347,8 @@ func openStore(dir, role string) (*store.Store, error) {
 		service, tenant, principal = "ternseal-lan-"+fp, "paired", lanpki.ClientName
 	}
 	return store.Open(filepath.Join(dir, "server.db"), store.Options{
-		Service: service,
+		Service:     service,
+		GroupCommit: groupCommit,
 		Authorize: func(id store.Identity, _ wire.Message) bool {
 			return id.Tenant == tenant && id.Principal == principal
 		},
@@ -356,7 +364,7 @@ func initialize(dir string) error {
 	if err := localpki.Generate(dir); err != nil {
 		return err
 	}
-	db, err := openStore(dir, "")
+	db, err := openStore(dir, "", false)
 	if err != nil {
 		return err
 	}
@@ -375,7 +383,7 @@ func listen(o options) (*tern.Server, *store.Store, error) {
 	if _, err = os.Stat(filepath.Join(o.dir, "server.db")); err != nil {
 		return nil, nil, err
 	}
-	db, err := openStore(o.dir, o.role)
+	db, err := openStore(o.dir, o.role, o.groupCommit)
 	if err != nil {
 		return nil, nil, err
 	}

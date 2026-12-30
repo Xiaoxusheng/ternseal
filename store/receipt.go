@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/Xiaoxusheng/ternseal/wire"
 	bolt "go.etcd.io/bbolt"
@@ -17,7 +18,10 @@ const (
 	gcBatch      = 64
 )
 
-var errExpired = errors.New("tern: receipt would expire before commit")
+var (
+	errExpired       = errors.New("tern: receipt would expire before commit")
+	errClockRollback = fmt.Errorf("%w: clock moved backwards", errHistory)
+)
 
 // clock 在取得 bbolt 排他写事务后运行。水位与回执同步持久化。
 // 只能防止相对已观察时间的回拨，不能检测人为整体恢复到旧文件。
@@ -25,7 +29,7 @@ func (s *Store) clock(tx *bolt.Tx) (uint64, error) {
 	n := s.opts.Now().UnixMilli()
 	m := tx.Bucket(meta)
 	if n < 0 || uint64(n) < max(m.Sequence(), s.floor) {
-		return 0, errHistory
+		return 0, errClockRollback
 	}
 	s.floor = uint64(n)
 	if uint64(n) > m.Sequence() {
@@ -92,7 +96,7 @@ func replay(req wire.Message, stored, want []byte) (wire.Message, error) {
 	return result, nil
 }
 
-func (s *Store) decide(tx *bolt.Tx, id Identity, req wire.Message, raw []byte) (wire.Message, error) {
+func (s *Store) decide(tx *bolt.Tx, id Identity, req wire.Message, raw []byte, expiry *uint64) (wire.Message, error) {
 	now, err := s.clock(tx)
 	if err != nil {
 		return wire.Message{}, err
@@ -103,7 +107,7 @@ func (s *Store) decide(tx *bolt.Tx, id Identity, req wire.Message, raw []byte) (
 	}
 	op := req.Fields[wire.Op]
 	t := binary.BigEndian.Uint64(op)
-	// now 源自非负 int64，故加 30 秒不溢出；不直接对不可信的 t 加保留期。
+	// now 源自非负 int64。先限制不可信的 t，再计算回执到期时间。
 	if t > now+futureMS {
 		return status(wire.Early), nil
 	}
@@ -136,13 +140,7 @@ func (s *Store) decide(tx *bolt.Tx, id Identity, req wire.Message, raw []byte) (
 	if err = log.Put(key, append(prefix, encoded...)); err != nil {
 		return wire.Message{}, err
 	}
-	// 在交给 bbolt 提交之前最后一次采样。越界必须让事务整体回滚。
-	end, err := s.clock(tx)
-	if err != nil {
-		return wire.Message{}, err
-	}
-	if end >= t && end-t >= keepMS {
-		return wire.Message{}, errExpired
-	}
+	// 只有本事务新增的回执受提交时限约束。整组完成后再统一采样时钟。
+	*expiry = min(*expiry, t+keepMS)
 	return resp, nil
 }

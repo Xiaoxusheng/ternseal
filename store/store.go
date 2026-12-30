@@ -27,11 +27,16 @@ type Options struct {
 	// CHECK/SEAL 的原方法取自 Ref，SEAL 还需封存权。回调在加锁前后都可能执行，
 	// 必须并发安全、仅读参数、快速返回，禁止反向调用 Store。
 	Authorize func(Identity, wire.Message) bool
+	// GroupCommit 允许同一个库中已排队的带 Op 请求共用同步事务。
+	// 默认逐条提交。启用时每组至多 16 个请求，排队达到 128 项时返回 BUSY。
+	// 事务失败会回滚整组，调用方须按原操作号恢复。
+	GroupCommit bool
 }
 
 type Store struct {
-	db   *bolt.DB
-	opts Options
+	db    *bolt.DB
+	opts  Options
+	queue writeQueue
 	// 只在 bbolt 写锁下访问。失败回滚到保存水位之间也不能接受旧时间。
 	floor uint64
 }
@@ -113,34 +118,24 @@ func (s *Store) Handle(id Identity, req wire.Message) wire.Message {
 	if !s.opts.Authorize(id, req) {
 		return status(wire.Denied)
 	}
-
-	var response wire.Message
-	transact := s.db.Update
-	if req.Code == wire.Read {
-		transact = s.db.View
+	if req.Code != wire.Read {
+		op := &writeRequest{id: id, req: req, raw: raw}
+		if s.opts.GroupCommit {
+			return s.submit(op)
+		}
+		s.commit([]*writeRequest{op})
+		return op.response
 	}
-	err = transact(func(tx *bolt.Tx) error {
+	var response wire.Message
+	err = s.db.View(func(tx *bolt.Tx) error {
 		if !s.opts.Authorize(id, req) {
 			response = status(wire.Denied)
 			return nil
 		}
 		var e error
-		if req.Code == wire.Read {
-			response, e = readValue(tx, resourceKey(id, req.Fields[wire.Target]))
-		} else {
-			response, e = s.decide(tx, id, req, raw)
-		}
+		response, e = readValue(tx, resourceKey(id, req.Fields[wire.Target]))
 		return e
 	})
-	if errors.Is(err, errExpired) {
-		// 回滚业务同时丢弃了事务中的时间更新，单独保存时间后再报告已过期。
-		if e := s.db.Update(func(tx *bolt.Tx) error {
-			return tx.Bucket(meta).SetSequence(s.floor)
-		}); e != nil {
-			return status(wire.Unavailable)
-		}
-		return status(wire.Expired)
-	}
 	if err != nil {
 		return status(wire.Unavailable)
 	}

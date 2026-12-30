@@ -70,7 +70,7 @@ func initializeLAN(dir, role string) error {
 		return err
 	}
 	if role == "server" {
-		db, err := openStore(dir, role)
+		db, err := openStore(dir, role, false)
 		if err != nil {
 			return err
 		}

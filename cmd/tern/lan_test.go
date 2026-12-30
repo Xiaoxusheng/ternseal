@@ -74,6 +74,7 @@ func TestPairedCLI(t *testing.T) {
 		}
 	}
 	server.role = "server"
+	server.groupCommit = true
 	srv, db, err := listen(server)
 	if err != nil {
 		t.Fatal(err)

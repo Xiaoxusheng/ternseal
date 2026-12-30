@@ -159,6 +159,7 @@ func TestRejectCLIOptions(t *testing.T) {
 		args []string
 	}{
 		{options{addr: "0.0.0.0:1234"}, []string{"serve"}},
+		{options{addr: "127.0.0.1:0", groupCommit: true}, []string{"read", "/a"}},
 		{options{addr: "127.0.0.1:0", match: "new"}, []string{"delete", "/a"}},
 		{options{addr: "127.0.0.1:0", match: "xyz"}, []string{"put", "/a", "a"}},
 		{options{addr: "127.0.0.1:0", format: "invalid"}, []string{"put", "/a", "a"}},
