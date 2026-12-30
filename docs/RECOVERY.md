@@ -78,3 +78,32 @@ func Register(ctx context.Context, c *tern.Client, j *tern.Journal, step string,
 5. 提交后可能收到确定的业务拒绝，例如 `REJECTED`。这也是终态。命令行输出 JSON 时务必读取 `code`，不能只凭进程退出码判断成功。
 
 服务端的原子边界覆盖任务计数器、任务内容和回执。接入真实的外部工具时，应另行实现下游去重、执行记录和失败对账。测试覆盖见 [客户端重放](../invoke_test.go)、[恢复状态](../resume_test.go)与[服务端事务](../store/agent_receipt_test.go)。
+
+## 备份和恢复服务端数据库
+
+[快照接口](../store/snapshot.go)适用于 Go 的 `store.Store`。示例中的 `s` 为已打开的存储实例。两个目标路径都必须是可信私有目录中的新文件，所在文件系统须支持硬链接。备份时一个只读事务同时复制资源、任务、回执、计数器和时间水位。大库备份可能拖慢扩容。
+
+```go
+record, err := s.Backup(snapshotPath)
+if err != nil {
+    return err
+}
+// saveRecord 是调用方提供的独立持久化函数。
+return saveRecord(record)
+```
+
+1. 在业务库以外可信、能防止回滚的位置保存返回的完整 `store.SnapshotRecord`。记录包括服务名、事务号、字节数和 SHA-256。另行记录业务提交进度。写入记录失败时，不能把这次快照用作自动恢复点。
+2. 切换前隔离原写入端，等待在途事务结束。确认可信记录对应目标服务，核对快照后有无更新。只要有遗漏或无法判断，就保持停写，核对业务、回执和客户端意图。快照不包含客户端日志和证书。
+3. 从独立存储读取最新可信记录 `latest`，调用 `store.RestoreSnapshot(snapshotPath, newDBPath, latest)`。恢复先复制到目标目录内的临时文件，再核对大小、摘要、事务号、服务、必需的数据桶和 bbolt 结构。验证通过才发布目标文件。函数不会启动服务或覆盖已有文件。
+4. 验证时间、身份和业务历史完整后才能启用唯一写入端。用原客户端日志和原票号查询未决请求。历史不明时，即使得到 `UNSEEN` 也不得据此重做业务。
+
+**校验一致只说明文件与给定记录匹配。** 如果快照与记录一起回滚，或者快照后又有写入，该 API 无法自行识别。需要零遗漏切换时，可在停写并排空请求后再做最终快照。服务端独立数据库副本之间没有自动同步或故障切换。
+
+两种操作均同步文件，再通过硬链接发布。非 Windows 平台还尝试同步父目录。Windows 未验证突然掉电后目录项是否保留。发布后的目录同步或临时文件清理可能报错，此时目标文件可能已存在。保留现场，核实错误和文件内容后再决定如何处理。
+
+可在仓库根目录复测[快照校验](../store/snapshot_test.go)和[提交后丢失响应再恢复](../integration_test.go)。
+
+```sh
+go test -count=3 -run '^TestRestoreSnapshot$' ./store
+go test -count=3 -run '^TestLostResponseAnd(Restore|Restart)$' .
+```
