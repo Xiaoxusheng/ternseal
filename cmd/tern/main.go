@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
@@ -35,6 +36,8 @@ const usage = `ternseal [options] command [args]
   put PATH DATA          store text, binary or JSON
   delete PATH            delete a resource
   call /jobs JSON        register a job
+  invoke KEY /jobs JSON  register once per local step key (reuse identical JSON)
+  resume TICKET          recover a pending job or write, may resend original bytes
   prepare /jobs JSON     save the CALL locally without sending
   send TICKET            send the pending original bytes
   check TICKET           fetch the original receipt
@@ -71,7 +74,7 @@ func run(ctx context.Context, o options, args []string) error {
 	if o.match != "" && cmd != "put" && cmd != "delete" {
 		return errors.New("-match only supports put/delete")
 	}
-	if (o.input != "" || o.format != "") && cmd != "put" && cmd != "call" && cmd != "prepare" {
+	if (o.input != "" || o.format != "") && cmd != "put" && cmd != "call" && cmd != "prepare" && cmd != "invoke" {
 		return errors.New("unexpected body options")
 	}
 	role, err := readRole(o.dir)
@@ -135,10 +138,27 @@ func run(ctx context.Context, o options, args []string) error {
 	target := args[0]
 	var req wire.Message
 	switch cmd {
-	case "put", "delete", "call", "prepare":
-		req, err = makeRequest(cmd, args, o)
+	case "put", "delete", "call", "prepare", "invoke":
+		method := cmd
+		if cmd == "invoke" {
+			if target == "" || len(args) < 2 || args[1] != "/jobs" || (o.format != "" && o.format != "json") {
+				return errors.New("expected invoke KEY /jobs with a JSON object")
+			}
+			method, args = "call", args[1:]
+		}
+		req, err = makeRequest(method, args, o)
 		if err != nil {
 			return err
+		}
+		if cmd == "invoke" && !bytes.HasPrefix(bytes.TrimSpace(req.Body), []byte("{")) {
+			return errors.New("invoke requires a JSON object")
+		}
+	case "resume":
+		if len(args) != 1 || len(target) != 20 {
+			return errors.New("expected resume TICKET with a 20-character hex ticket")
+		}
+		if _, err := hex.DecodeString(target); err != nil {
+			return errors.New("invalid ticket")
 		}
 	case "send", "check", "seal", "read", "result":
 		if len(args) != 1 {
@@ -188,6 +208,10 @@ func run(ctx context.Context, o options, args []string) error {
 	var res wire.Message
 	id := target
 	switch cmd {
+	case "invoke":
+		id, res, err = j.Invoke(ctx, c, target, req)
+	case "resume":
+		res, err = j.Resume(ctx, c, id)
 	case "check":
 		res, err = j.Check(ctx, c, id)
 	case "seal":
