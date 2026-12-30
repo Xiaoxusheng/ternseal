@@ -12,6 +12,24 @@ TernSeal 是面向内网服务的可靠写入协议，提供 Go 实现。写入�
 
 ## 性能实测
 
+### Linux 服务器对照
+
+同一台服务器上复用一条双向 TLS 1.3 连接，1 KiB 正文、8 并发、三轮中位数，单位为次/秒。三种传输共用业务逻辑、版本和回执，PUT 均在服务端同步落盘。此表不计客户端日志。
+
+| 传输 | READ | PUT 逐笔提交 | PUT 组提交 |
+|---|---:|---:|---:|
+| TernSeal / QUIC | 3,394.7 | 91.9 | 305.7 |
+| HTTP/2 | 2,258.9 | 89.1 | 289.0 |
+| gRPC | 3,132.7 | 74.5 | 288.8 |
+
+服务端默认逐笔提交。并发写入时可用 `ternseal -group-commit serve` 或在现有 `store.Options` 中启用 `GroupCommit`。串行读写在这台机器上以 gRPC 的默认结果最快。详见[性能报告](docs/PERFORMANCE.md)、[三协议逐轮数据](docs/transport-performance.csv)和[复测命令](benchmarks/compare/README.md)。
+
+**需要客户端崩溃恢复时，请参考双端持久化结果。** 在同一台 Linux 服务器上，8 并发 PUT 的吞吐从默认配置的每秒 31.4 次提高到 73.5 次。优化配置同时启用服务端组提交和 12 ms 的客户端合并等待，P95 从 277.7 ms 降至 153.7 ms。客户端仍默认等待 1 ms，建议按实际磁盘和负载复测。见[双端逐轮数据](docs/journal-performance.csv)。
+
+两台异地 Linux 主机已完成通信和恢复验证。丢包、双向断网、进程崩溃与磁盘写入失败在隔离环境中分别验证。两组超过 24 小时的长测仍在运行。详见[服务器试用记录](docs/TRIAL.md)。
+
+### Windows 回环历史结果
+
 Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。读取沿用首轮数据，写入和任务登记采用日志优化后的复测。双端持久化包含客户端先保存意图、服务端提交变更和回执、客户端再保存结果。
 
 | 场景 | 并发 | 成功请求/秒 | P95 延迟 |
@@ -135,6 +153,7 @@ go get github.com/Xiaoxusheng/ternseal@master
 | `store.Open`、`Store.Handle` | 业务写入与原始回执同事务提交。未提供授权回调时拒绝访问 |
 | `tern.Dial`、`Client.Read` | 一条连接多流并发。TLS 配置须给出 DNS 服务名、可信根和单一客户端身份 |
 | `tern.NewWrite`、`Journal.Prepare`、`Journal.Send` | 为新意图生成 Op，保存原始请求，再发送 |
+| `tern.OpenJournalWithOptions` | 用 `JournalOptions.MaxBatchDelay` 调整并发日志合并的等待时间，默认 1 ms |
 | `Journal.Invoke`、`Journal.PrepareOnce`、`Journal.Resume` | 按稳定的工作流步骤键去重，原子保存绑定，按原票号恢复 |
 | `Journal.Check`、`Journal.Stop`、`Journal.Seal` | 断线后查询、离线停止本地重发、在线封存 |
 | `Client.RoundTrip`、`tern.Reference` | 低层接口，调用方自己负责请求持久化、原始条件核验和恢复策略 |
