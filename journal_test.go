@@ -2,6 +2,7 @@ package tern
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/Xiaoxusheng/ternseal/wire"
@@ -98,6 +99,13 @@ func TestJournalRefusesInconsistentFinal(t *testing.T) {
 	expect(t, m, err, wire.Result)
 	if _, err = j.Check(n.ctx, c, id); err == nil {
 		t.Fatal("accepted contradictory final status")
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j = n.journal(t)
+	if _, err = j.Resume(n.ctx, c, id); !errors.Is(err, ErrReview) {
+		t.Fatal("automatic recovery ignored inconsistent receipts", err)
 	}
 	local, ok, err := j.Result(id)
 	if err != nil || !ok || local.Code != wire.Result {

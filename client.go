@@ -14,10 +14,12 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// Client 在一个 QUIC 连接上并发发起请求。断线后请重新 Dial。
+// Client 在一个 QUIC 连接上并发发起请求。仅 Journal.Invoke 和 Resume 可临时重连。
 type Client struct {
 	conn  *quic.Conn
 	scope [32]byte
+	addr  string
+	cfg   *tls.Config
 }
 
 // Dial 要求 cfg.ServerName 是预配置的 DNS 名，addr 是实际 UDP 地址。
@@ -45,7 +47,7 @@ func Dial(ctx context.Context, addr string, cfg *tls.Config) (*Client, error) {
 		fp.Write(binary.BigEndian.AppendUint64(nil, uint64(len(part))))
 		fp.Write(part)
 	}
-	c := &Client{conn: conn}
+	c := &Client{conn: conn, addr: addr, cfg: cfg.Clone()}
 	copy(c.scope[:], fp.Sum(nil))
 	return c, nil
 }

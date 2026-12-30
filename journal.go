@@ -31,6 +31,7 @@ type Intent struct {
 
 type entry struct {
 	Scope    [32]byte
+	Step     []byte `json:"Step,omitempty"`
 	Original []byte
 	Stopping bool
 	Review   bool
@@ -153,15 +154,15 @@ func (j *Journal) List() ([]Intent, error) {
 			if e.Stopping {
 				state = "STOPPING"
 			}
-			if e.Review {
-				state = "REVIEW"
-			}
 			if len(e.Final) > 0 {
-				m, err := wire.Decode(e.Final)
+				m, err := e.result(req)
 				if err != nil {
 					return err
 				}
 				state = "DONE/" + m.Code.String()
+			}
+			if e.Review {
+				state = "REVIEW"
 			}
 			out = append(out, Intent{Ticket: string(k), Method: req.Code, State: state})
 			return nil
@@ -177,14 +178,19 @@ func (j *Journal) Result(id string) (m wire.Message, ok bool, err error) {
 		if err != nil || len(e.Final) == 0 {
 			return err
 		}
-		m, err = wire.Decode(e.Final)
-		if err != nil || m.Code.IsAttemptError() || wire.ValidateResponse(req, m) != nil {
-			return errors.New("tern: corrupt local result")
-		}
-		ok = true
-		return nil
+		m, err = e.result(req)
+		ok = err == nil
+		return err
 	})
 	return
+}
+
+func (e entry) result(req wire.Message) (wire.Message, error) {
+	m, err := wire.Decode(e.Final)
+	if err != nil || m.Code.IsAttemptError() || wire.ValidateResponse(req, m) != nil {
+		return wire.Message{}, errors.New("tern: corrupt local result")
+	}
+	return m, nil
 }
 
 // Stop 只在本地禁止原请求再次发送。它允许离线调用，随后必须联网 Seal 才能确认结果。
@@ -205,22 +211,22 @@ func (j *Journal) Stop(id string) error {
 
 // Send 提交或原样重发未决请求。禁止重发已进入停止流程或已有终态的操作。
 func (j *Journal) Send(ctx context.Context, c *Client, id string) (wire.Message, error) {
-	return j.attempt(ctx, c, id, 0)
+	return j.attempt(ctx, c, id, 0, false)
 }
 
 // Check 从当前服务器查询，结果仍须匹配原始条件。
 func (j *Journal) Check(ctx context.Context, c *Client, id string) (wire.Message, error) {
-	return j.attempt(ctx, c, id, wire.Check)
+	return j.attempt(ctx, c, id, wire.Check, false)
 }
 
 // Seal 在发包前持久化 STOPPING，即使进程退出也不能再发原请求。
 func (j *Journal) Seal(ctx context.Context, c *Client, id string) (wire.Message, error) {
-	return j.attempt(ctx, c, id, wire.Seal)
+	return j.attempt(ctx, c, id, wire.Seal, false)
 }
 
-func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire.Code) (wire.Message, error) {
-	var original wire.Message
-	// SEND 和 CHECK 只读快照。SEAL 必须在发包前提交停止决定。
+func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire.Code, automatic bool) (wire.Message, error) {
+	var original, local wire.Message
+	// 原写入和 CHECK 只读快照。手动 SEAL 必须在发包前提交停止决定。
 	// 已获准的在途请求与 SEAL 由服务端按同一 Op 裁决。
 	transact := j.db.View
 	if action == wire.Seal {
@@ -236,6 +242,18 @@ func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire
 			return errors.New("tern: service or client identity changed")
 		}
 		original = req
+		if automatic {
+			switch {
+			case e.Review:
+				return ErrReview
+			case len(e.Final) != 0:
+				local, err = e.result(req)
+				return err
+			case e.Stopping:
+				// STOPPING 已落盘。即使刚刚查到 UNSEEN，也不允许再发原文。
+				action = wire.Seal
+			}
+		}
 		if action == 0 && (e.Stopping || e.Review || len(e.Final) > 0) {
 			return errors.New("tern: cannot resend, use CHECK")
 		}
@@ -245,8 +263,8 @@ func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire
 		}
 		return nil
 	})
-	if err != nil {
-		return wire.Message{}, err
+	if err != nil || local.Code != 0 {
+		return local, err
 	}
 	send := original
 	if action != 0 {
@@ -257,9 +275,12 @@ func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire
 	}
 	res, err := c.RoundTrip(ctx, send)
 	if err != nil {
+		if automatic {
+			return wire.Message{}, &exchangeError{err}
+		}
 		return wire.Message{}, err
 	}
-	if res.Code == wire.Conflict || (res.Code == wire.Expired && action != 0) {
+	if res.Code == wire.Conflict || res.Code == wire.Expired || res.Code == wire.Denied {
 		err = j.db.Update(func(tx *bolt.Tx) error {
 			b := tx.Bucket(intents)
 			e, _, err := load(b, id)
@@ -281,7 +302,9 @@ func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire
 	if err != nil {
 		return wire.Message{}, err
 	}
+	var inconsistent bool
 	err = j.update(func(tx *bolt.Tx) error {
+		inconsistent = false
 		b := tx.Bucket(intents)
 		e, _, err := load(b, id)
 		if err != nil {
@@ -289,15 +312,21 @@ func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire
 		}
 		if len(e.Final) > 0 {
 			if !bytes.Equal(e.Final, final) {
-				return errors.New("tern: inconsistent final receipts")
+				// 留存第一份证据。先持久化停止自动恢复的决定，再向调用者报错。
+				e.Review, inconsistent = true, true
+				return e.save(b, id)
 			}
 			return nil
 		}
+		e.Review = false
 		e.Final = final
 		return e.save(b, id)
 	})
 	if err != nil {
 		return wire.Message{}, fmt.Errorf("tern: persist result: %w", err)
+	}
+	if inconsistent {
+		return wire.Message{}, fmt.Errorf("tern: inconsistent final receipts: %w", ErrReview)
 	}
 	return res, nil
 }
