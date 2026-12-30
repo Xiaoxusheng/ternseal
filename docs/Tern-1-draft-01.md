@@ -473,3 +473,7 @@ d0 f9 0f 62 80 01 22 23 63 3f 60 8e ef c3 ee 0d
 `tern/1-d01` 只用于双方预配置的草案试验。它不代表公共分配，也没有约定默认端口或注册 URI 方案。公开部署前应完成 [ALPN 标识注册](https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids) 及冲突检查，明确长期兼容策略。
 
 进入稳定版前，应保留双向互通报告、上述故障场景的业务计数和事务证据、峰值容量与长期恢复数据，并完成独立安全评审。若只能验证单机编码，应继续使用草案标识。
+
+### 许可证
+
+本草案的原创内容采用 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)（`Apache-2.0`）。引用的外部标准保留各自的许可条款。
