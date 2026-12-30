@@ -2,30 +2,17 @@
 
 [Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[路线图](docs/ROADMAP.md)　[局域网配对](docs/LAN.md)　[性能报告](docs/PERFORMANCE.md)
 
-TernSeal 是一个用 Go 编写的请求与响应协议实现。写入后突然断网，客户端可以用 `CHECK` 查回原始回执。如果决定放弃，`SEAL` 会返回已提交的结果，或阻止尚未执行的请求在稍后生效。
+TernSeal 是面向内网服务的可靠写入协议，提供 Go 实现。写入后突然断网，客户端可以用 `CHECK` 查回原始回执。如果决定放弃，`SEAL` 会返回已提交的结果，或阻止尚未执行的请求在稍后生效。
 
 它实现 [Tern/1 Draft 01](docs/Tern-1-draft-01.md) 的六个方法，使用 QUIC v1 和 TLS 1.3 双向证书验证。TernSeal 是项目名，协议标识保留 `tern/1-d01`。两端各自维护持久状态，服务端使用 bbolt 将资源与回执写入同一事务。
 
 ## 发展方向
 
-TernSeal 优先解决 AI Agent 在工作流重启后重复提交工具调用的问题。1.0 聚焦可靠请求、事务回执、断线恢复和性能优化。1.1 规划双向通信与任务进度订阅，2.0 规划流式传输、集群、多语言 SDK 和网关。各阶段的验收条件见[路线图](docs/ROADMAP.md)。当前仍是协议草案。
-
-## AI Agent 任务登记
-
-启动下文的单机服务后，在客户端连续运行两次相同命令。
-
-```powershell
-.\ternseal.exe invoke run-42/step-3 /jobs '{}'
-.\ternseal.exe invoke run-42/step-3 /jobs '{}'
-```
-
-同一份客户端日志会返回相同的票号和任务号。重启后用相同步骤键和原始参数继续即可。换参数会报冲突。若只有票号，`check TICKET` 只查回执，`resume TICKET` 会按已保存的意图继续，可能重发原请求。详见 [Agent 接入、恢复和对账](docs/AGENT.md)。
-
-服务端将任务、计数器和回执一起提交。`RESULT` 代表登记成功，实际工具执行和外部副作用需要下游处理。独立的客户端数据库不共享步骤键。
+1.0 聚焦可靠请求、事务回执、断线恢复和性能优化，以配置变更和任务登记为首批用例。1.1 规划双向通信和事件订阅，2.0 规划流式传输、集群、多语言 SDK 和网关。各阶段的验收条件见[路线图](docs/ROADMAP.md)。当前仍是协议草案。
 
 ## 性能实测
 
-Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。读取沿用首轮数据，写入和 Agent 任务采用日志优化后的复测。双端持久化包含客户端先保存意图、服务端提交变更和回执、客户端再保存结果。
+Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。读取沿用首轮数据，写入和任务登记采用日志优化后的复测。双端持久化包含客户端先保存意图、服务端提交变更和回执、客户端再保存结果。
 
 | 场景 | 并发 | 成功请求/秒 | P95 延迟 |
 |---|---:|---:|---:|
@@ -34,8 +21,8 @@ Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。
 | READ 每次重新握手 | 1 | 392 | 3.354 ms |
 | PUT 双端持久化 | 1 | 195 | 6.217 ms |
 | PUT 双端持久化 | 8 | 497 | 20.064 ms |
-| Agent 登记新任务 | 1 | 183 | 6.713 ms |
-| Agent 登记新任务 | 8 | 442 | 21.609 ms |
+| 登记新任务 | 1 | 183 | 6.713 ms |
+| 登记新任务 | 8 | 442 | 21.609 ms |
 
 这些结果只反映当前机器上的短时负载。见[测试环境和复测方法](docs/PERFORMANCE.md)、[优化前后逐轮 CSV](docs/agent-performance.csv)和[首轮 CSV](docs/performance.csv)。
 
@@ -82,15 +69,32 @@ PASS
 
 在同一目录的第二个窗口执行以下命令。两端默认使用 `127.0.0.1:7443`。如有端口冲突，给两端每条命令都加相同的 `-addr 127.0.0.1:17443`，放在子命令前面。可用 `-dir` 指定私有数据目录。
 
+### 区分原写入回执和当前配置
+
+示例用一个独立路径保存工作线程数。先把配置从 4 改为 8，再改为 12。重新查询第一次修改的回执，并检查当前值。
+
 ```powershell
-.\ternseal.exe -match new put /greeting hello
-$old = .\ternseal.exe read /greeting | ConvertFrom-Json
-.\ternseal.exe -match $old.version put /greeting world
-.\ternseal.exe -match $old.version delete /greeting
-.\ternseal.exe read /greeting
+$path = "/config/workers-" + [guid]::NewGuid().ToString('N')
+$v1 = .\ternseal.exe -match new put $path 4 | ConvertFrom-Json
+$v2 = .\ternseal.exe -match $v1.version put $path 8 | ConvertFrom-Json
+$v3 = .\ternseal.exe -match $v2.version put $path 12 | ConvertFrom-Json
+.\ternseal.exe check $v2.ticket
+.\ternseal.exe -match $v1.version put $path 16
+.\ternseal.exe read $path
 ```
 
-以上操作中，第三条命令成功后版本已经改变，第四条应得到 `STALE`，最后仍能读到 `world`。`PUT` 不带 `-match` 时允许整体覆盖。传文件使用 `-format bytes -file .\photo.bin put /photo`，读取二进制时 CLI 输出 Base64。单条正文最大 1 MiB。
+`check` 返回 `STORED` 和 `$v2.version`。使用旧版本 v1 的写入返回 `STALE`。最后的 `read` 返回 `VALUE`、`$v3.version` 和当前值 `12`。这些回执只能确认服务端保存了配置，实际进程是否应用还需另行确认。
+
+`PUT` 不带 `-match` 时允许整体覆盖。传文件使用 `-format bytes -file .\photo.bin put /photo`，读取二进制时 CLI 输出 Base64。单条正文最大 1 MiB。
+
+### 任务登记与恢复
+
+```powershell
+.\ternseal.exe invoke demo-42/register /jobs '{}'
+.\ternseal.exe invoke demo-42/register /jobs '{}'
+```
+
+在同一份客户端日志中，同一步骤键和相同请求会返回原票号和任务号，换参数会报冲突。独立的客户端数据库不共享步骤键。`check TICKET` 只查回执，`resume TICKET` 会按已保存的意图继续，可能重发原请求。详见[可靠调用与断线恢复](docs/RECOVERY.md)。
 
 ### 查询与封存
 
@@ -180,7 +184,7 @@ go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 10s ./wire
 | 双端独立生成身份、核对指纹、拒绝错误证书和地址 | `TestPairedCLI`、`TestLANAddressScope`、`TestPairedHandshake` |
 | [32 个字节向量](testdata/tern-vectors.json)、分片、FIN、边界和非法格式 | `wire.TestVectors`、`TestReceiveFinAndReset`、`TestExactLimits`、`TestIJSON` |
 | 服务端已提交但客户端未收到响应，关闭两端后重开数据库和同一端口 | `TestLostResponseAndRestart` |
-| Agent 同步骤并发、静默掉线、丢回执、丢票号及停止与查询竞争 | `TestConcurrentAgentStep`、`TestInvokeLostReply`、`TestResumeStopDuringCheck` |
+| 同一步骤并发、静默掉线、丢回执、丢票号及停止与查询竞争 | `TestConcurrentAgentStep`、`TestInvokeLostReply`、`TestResumeStopDuringCheck` |
 | 回执写入失败时任务回滚、并发封存后重开数据库 | `TestAgentReceiptWriteFailureRollsBackJob`、`TestAgentReceiptRaceAndReopen` |
 | 两连接共 100 份相同 CALL，业务计数只增加一次 | `TestConcurrentConnections` |
 | 1 MiB 跨流控窗口传输、条件变更与旧版本回放 | `TestLargeBodyConditionalAndReplay` |
