@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Xiaoxusheng/ternseal"
+	"github.com/Xiaoxusheng/ternseal/filetransfer"
 	"github.com/Xiaoxusheng/ternseal/internal/lanpki"
 	"github.com/Xiaoxusheng/ternseal/internal/localpki"
 	"github.com/Xiaoxusheng/ternseal/store"
@@ -37,6 +38,9 @@ const usage = `ternseal [options] command [args]
   unpair-client SHA256   remove an additional LAN client
   clients                list LAN clients configured for the next server start
   serve                  listen on the specified local UDP address
+  serve-files            serve a dedicated file namespace on this address
+  upload FILE            send a file to serve-files, resuming by content
+  download ID DEST       resume and verify a file without overwriting DEST
   read PATH              read a resource
   put PATH DATA          store text, binary or JSON
   delete PATH            delete a resource
@@ -53,7 +57,7 @@ Options must precede the command.`
 
 type options struct {
 	dir, addr, match, format, input, role string
-	groupCommit                           bool
+	groupCommit, files                    bool
 }
 
 func main() {
@@ -80,8 +84,8 @@ func run(ctx context.Context, o options, args []string) error {
 		args = []string{"demo"}
 	}
 	cmd, args := args[0], args[1:]
-	if o.groupCommit && cmd != "serve" {
-		return errors.New("-group-commit only supports serve")
+	if o.groupCommit && cmd != "serve" && cmd != "serve-files" {
+		return errors.New("-group-commit only supports serve or serve-files")
 	}
 	if o.match != "" && cmd != "put" && cmd != "delete" {
 		return errors.New("-match only supports put/delete")
@@ -121,7 +125,8 @@ func run(ctx context.Context, o options, args []string) error {
 			return initializeLAN(o.dir, cmd[len("init-"):])
 		case "fingerprint":
 			return showIdentity(o.dir, role)
-		case "serve":
+		case "serve", "serve-files":
+			o.files = cmd == "serve-files"
 			if role == "client" {
 				return errors.New("client identity cannot serve")
 			}
@@ -150,6 +155,9 @@ func run(ctx context.Context, o options, args []string) error {
 	}
 	if role == "server" {
 		return errors.New("use the client state directory")
+	}
+	if cmd == "upload" || cmd == "download" {
+		return transferFile(ctx, o, cmd, args)
 	}
 	target := args[0]
 	var req wire.Message
@@ -360,10 +368,10 @@ func openStore(dir, role string, groupCommit bool, clients lanpki.Clients) (*sto
 		GroupCommit: groupCommit,
 		Authorize: func(id store.Identity, req wire.Message) bool {
 			if role != "server" {
-				return id.Tenant == "demo" && id.Principal == localpki.ClientName
+				return (id.Tenant == "demo" || id.Tenant == "files-demo") && id.Principal == localpki.ClientName
 			}
 			access := clients.Access(id.Principal)
-			return id.Tenant == "paired" && (access == lanpki.ReadWrite || access == lanpki.ReadOnly && req.Code == wire.Read)
+			return (id.Tenant == "paired" || id.Tenant == "files-paired") && (access == lanpki.ReadWrite || access == lanpki.ReadOnly && req.Code == wire.Read)
 		},
 	})
 }
@@ -405,6 +413,10 @@ func listen(o options) (*tern.Server, *store.Store, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// 文件服务复用原证书和存储，但与普通服务隔离资源及回执。
+	if o.files {
+		tenant = "files-" + tenant
+	}
 	s, err := tern.Listen(o.addr, host, cfg, func(ctx context.Context, peer *x509.Certificate, req wire.Message) wire.Message {
 		principal := localpki.ClientName
 		if o.role == "server" {
@@ -415,7 +427,11 @@ func listen(o options) (*tern.Server, *store.Store, error) {
 		if ctx.Err() != nil {
 			return wire.Message{Code: wire.Unavailable}
 		}
-		return db.Handle(store.Identity{Tenant: tenant, Principal: principal}, req)
+		id := store.Identity{Tenant: tenant, Principal: principal}
+		if o.files {
+			return filetransfer.Handle(req, func(m wire.Message) wire.Message { return db.Handle(id, m) })
+		}
+		return db.Handle(id, req)
 	})
 	if err != nil {
 		db.Close()
