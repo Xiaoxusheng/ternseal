@@ -2,6 +2,8 @@ module github.com/Xiaoxusheng/ternseal
 
 go 1.27.2
 
+toolchain go1.27.5
+
 require (
 	github.com/quic-go/quic-go v0.67.0
 	go.etcd.io/bbolt v1.5.1

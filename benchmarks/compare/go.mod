@@ -2,6 +2,8 @@ module github.com/Xiaoxusheng/ternseal/benchmarks/compare
 
 go 1.27.2
 
+toolchain go1.27.5
+
 require (
 	github.com/Xiaoxusheng/ternseal v0.0.0
 	google.golang.org/grpc v1.86.0
