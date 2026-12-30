@@ -19,6 +19,8 @@ import (
 
 // 只使用测试套件创建的回环服务和临时数据库，不接受外部地址。
 var runPerformance = flag.Bool("tern-perf", false, "run the local, disk-backed QUIC performance matrix")
+var perfGroupCommit = flag.Bool("tern-perf-group", false, "enable synchronous server group commit in TestPerformance")
+var perfJournalDelay = flag.Duration("tern-perf-delay", 0, "override concurrent journal batch delay for the journal workload")
 
 type workload struct {
 	name                 string
@@ -31,7 +33,7 @@ func TestPerformance(t *testing.T) {
 	if !*runPerformance {
 		t.Skip("opt in with -args -tern-perf")
 	}
-	t.Logf("%s %s/%s GOMAXPROCS=%d", runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0))
+	t.Logf("%s %s/%s GOMAXPROCS=%d group=%t journalDelayOverride=%s", runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0), *perfGroupCommit, *perfJournalDelay)
 	for _, w := range []workload{
 		{"read", 1, 1024, 5000},
 		{"read", 8, 1024, 12000},
@@ -99,6 +101,7 @@ func TestPerformance(t *testing.T) {
 func (w workload) operation(t *testing.T) func() error {
 	t.Helper()
 	n := lab(t)
+	n.groupCommit = *perfGroupCommit
 	n.start(t, nil)
 	c := n.client(t)
 	const path = "/bench"
@@ -186,7 +189,7 @@ func (w workload) operation(t *testing.T) func() error {
 	case "journal", "put":
 		var j *Journal
 		if w.name == "journal" {
-			j = n.journal(t)
+			j = n.journalWithOptions(t, JournalOptions{MaxBatchDelay: *perfJournalDelay})
 		}
 		return func() error {
 			// 每次生成全新操作号，避免把去重回放计作新提交。

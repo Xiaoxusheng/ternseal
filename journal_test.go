@@ -3,16 +3,37 @@ package tern
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Xiaoxusheng/ternseal/wire"
 	bolt "go.etcd.io/bbolt"
 )
 
+func TestJournalOptions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "client.db")
+	if j, err := OpenJournalWithOptions(path, JournalOptions{MaxBatchDelay: -time.Millisecond}); err == nil {
+		j.Close()
+		t.Fatal("negative delay accepted")
+	}
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if j.db.MaxBatchDelay != time.Millisecond || j.db.MaxBatchSize != 16 || j.db.NoSync {
+		t.Fatal("unexpected journal defaults")
+	}
+}
+
 func TestJournalSyncBoundaries(t *testing.T) {
 	n := lab(t)
 	n.start(t, nil)
-	c, j := n.client(t), n.journal(t)
+	c, j := n.client(t), n.journalWithOptions(t, JournalOptions{MaxBatchDelay: 12 * time.Millisecond})
+	if j.db.MaxBatchDelay != 12*time.Millisecond || j.db.NoSync {
+		t.Fatal("unexpected custom journal settings")
+	}
 	lastCommit := func() int {
 		t.Helper()
 		var id int

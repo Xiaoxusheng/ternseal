@@ -21,13 +21,19 @@ import (
 )
 
 type testNet struct {
-	dir  string
-	addr string
-	ctx  context.Context
-	tls  *tls.Config
+	dir         string
+	addr        string
+	ctx         context.Context
+	tls         *tls.Config
+	groupCommit bool
 }
 
 func lab(t *testing.T) *testNet {
+	t.Helper()
+	return labFor(t, 30*time.Second)
+}
+
+func labFor(t *testing.T, timeout time.Duration) *testNet {
 	t.Helper()
 	dir := t.TempDir()
 	if err := localpki.Generate(dir); err != nil {
@@ -37,14 +43,15 @@ func lab(t *testing.T) *testNet {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	t.Cleanup(cancel)
 	return &testNet{dir: dir, addr: "127.0.0.1:0", ctx: ctx, tls: cfg}
 }
 func (n *testNet) start(t *testing.T, hook func(context.Context, wire.Message, wire.Message) wire.Message) func() {
 	t.Helper()
 	db, err := store.Open(filepath.Join(n.dir, "server.db"), store.Options{Service: "test",
-		Authorize: func(id store.Identity, _ wire.Message) bool { return id.Principal == localpki.ClientName }})
+		GroupCommit: n.groupCommit,
+		Authorize:   func(id store.Identity, _ wire.Message) bool { return id.Principal == localpki.ClientName }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +94,11 @@ func (n *testNet) client(t *testing.T) *Client {
 }
 func (n *testNet) journal(t *testing.T) *Journal {
 	t.Helper()
-	j, err := OpenJournal(filepath.Join(n.dir, "client.db"))
+	return n.journalWithOptions(t, JournalOptions{})
+}
+func (n *testNet) journalWithOptions(t *testing.T, opts JournalOptions) *Journal {
+	t.Helper()
+	j, err := OpenJournalWithOptions(filepath.Join(n.dir, "client.db"), opts)
 	if err != nil {
 		t.Fatal(err)
 	}

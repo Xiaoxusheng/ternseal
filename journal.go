@@ -21,6 +21,13 @@ type Journal struct {
 	writers atomic.Int32
 }
 
+// JournalOptions 调整同一日志内的并发合并，不改变同步提交和恢复语义。
+type JournalOptions struct {
+	// MaxBatchDelay 为并发写入收集同批请求的等待时间，零值使用 1 ms。
+	// 单个写入直接提交。等待写锁与磁盘同步的时间另计。
+	MaxBatchDelay time.Duration
+}
+
 var intents = []byte("tern/1-d01/client")
 
 type Intent struct {
@@ -40,6 +47,17 @@ type entry struct {
 
 // OpenJournal 打开客户端专用文件。日志含请求正文，请勿放入公共目录。
 func OpenJournal(path string) (*Journal, error) {
+	return OpenJournalWithOptions(path, JournalOptions{})
+}
+
+// OpenJournalWithOptions 在接收写入前固定合并参数。过长的等待会增加尾延迟。
+func OpenJournalWithOptions(path string, opts JournalOptions) (*Journal, error) {
+	if opts.MaxBatchDelay < 0 {
+		return nil, errors.New("tern: negative journal batch delay")
+	}
+	if opts.MaxBatchDelay == 0 {
+		opts.MaxBatchDelay = time.Millisecond
+	}
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
 	if err != nil {
 		return nil, err
@@ -64,7 +82,7 @@ func OpenJournal(path string) (*Journal, error) {
 		return nil, err
 	}
 	db.MaxBatchSize = 16
-	db.MaxBatchDelay = time.Millisecond
+	db.MaxBatchDelay = opts.MaxBatchDelay
 	return &Journal{db: db}, nil
 }
 
