@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/Xiaoxusheng/ternseal/wire"
@@ -15,7 +16,10 @@ import (
 )
 
 // Journal 是调用端的持久意图日志。每个进程只打开一次，允许并发使用。
-type Journal struct{ db *bolt.DB }
+type Journal struct {
+	db      *bolt.DB
+	writers atomic.Int32
+}
 
 var intents = []byte("tern/1-d01/client")
 
@@ -39,21 +43,42 @@ func OpenJournal(path string) (*Journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = db.Update(func(tx *bolt.Tx) error {
-		if k, _ := tx.Cursor().First(); k != nil && tx.Bucket(intents) == nil {
+	var create bool
+	err = db.View(func(tx *bolt.Tx) error {
+		k, _ := tx.Cursor().First()
+		create = k == nil
+		if !create && tx.Bucket(intents) == nil {
 			return errors.New("tern: not a client journal")
 		}
-		_, err := tx.CreateBucketIfNotExists(intents)
-		return err
+		return nil
 	})
+	if err == nil && create {
+		err = db.Update(func(tx *bolt.Tx) error {
+			_, err := tx.CreateBucket(intents)
+			return err
+		})
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Journal{db}, nil
+	db.MaxBatchSize = 16
+	db.MaxBatchDelay = time.Millisecond
+	return &Journal{db: db}, nil
 }
 
 func (j *Journal) Close() error { return j.db.Close() }
+
+// 单个写入直接提交。并发时合并客户端的落盘操作，仍等同步提交成功才返回。
+// Batch 可能在回滚后重跑回调，回调必须只操作事务内的数据，禁止发包。
+func (j *Journal) update(fn func(*bolt.Tx) error) error {
+	n := j.writers.Add(1)
+	defer j.writers.Add(-1)
+	if n == 1 {
+		return j.db.Update(fn)
+	}
+	return j.db.Batch(fn)
+}
 
 func ticket(m wire.Message) string {
 	sum := sha256.Sum256(m.Fields[wire.Op])
@@ -94,7 +119,7 @@ func (j *Journal) Prepare(c *Client, req wire.Message) (string, error) {
 		return "", err
 	}
 	id := ticket(req)
-	err = j.db.Update(func(tx *bolt.Tx) error {
+	err = j.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(intents)
 		if b.Get([]byte(id)) != nil {
 			prev, _, err := load(b, id)
@@ -195,7 +220,13 @@ func (j *Journal) Seal(ctx context.Context, c *Client, id string) (wire.Message,
 
 func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire.Code) (wire.Message, error) {
 	var original wire.Message
-	err := j.db.Update(func(tx *bolt.Tx) error {
+	// SEND 和 CHECK 只读快照。SEAL 必须在发包前提交停止决定。
+	// 已获准的在途请求与 SEAL 由服务端按同一 Op 裁决。
+	transact := j.db.View
+	if action == wire.Seal {
+		transact = j.db.Update
+	}
+	err := transact(func(tx *bolt.Tx) error {
 		b := tx.Bucket(intents)
 		e, req, err := load(b, id)
 		if err != nil {
@@ -250,7 +281,7 @@ func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire
 	if err != nil {
 		return wire.Message{}, err
 	}
-	err = j.db.Update(func(tx *bolt.Tx) error {
+	err = j.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(intents)
 		e, _, err := load(b, id)
 		if err != nil {
