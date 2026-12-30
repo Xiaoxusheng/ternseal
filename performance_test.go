@@ -3,11 +3,14 @@ package tern
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +41,10 @@ func TestPerformance(t *testing.T) {
 		{"put", 8, 1024, 600},
 		{"journal", 1, 1024, 400},
 		{"journal", 8, 1024, 400},
+		{"invoke", 1, 1024, 400},
+		{"invoke", 8, 1024, 400},
+		{"replay", 1, 1024, 5000},
+		{"replay", 8, 1024, 12000},
 		{"check", 1, 1024, 600},
 		{"read", 1, 1 << 20, 128},
 	} {
@@ -139,6 +146,40 @@ func (w workload) operation(t *testing.T) func() error {
 			}
 			if r.Code != wire.Stored || !bytes.Equal(r.Fields[wire.Version], version) {
 				return fmt.Errorf("wrong receipt: %s", r.Code)
+			}
+			return nil
+		}
+	case "invoke", "replay":
+		j := n.journal(t)
+		// 同样大小的合法 JSON，区别只在于每次是否使用新的步骤键。
+		body = append([]byte(`{"input":"`), bytes.Repeat([]byte("x"), w.size-12)...)
+		body = append(body, '"', '}')
+		var step atomic.Uint64
+		seen := make([]atomic.Bool, w.count+min(w.count/10, 64)+1)
+		return func() error {
+			req, err := NewWrite(wire.Call, "/jobs", 3, body, nil)
+			if err != nil {
+				return err
+			}
+			key := "run/step"
+			if w.name == "invoke" {
+				key += strconv.FormatUint(step.Add(1), 10)
+			}
+			id, res, err := j.Invoke(n.ctx, c, key, req)
+			if err != nil {
+				return err
+			}
+			var reply struct{ Job int }
+			if id == "" || res.Code != wire.Result || json.Unmarshal(res.Body, &reply) != nil ||
+				reply.Job < 1 || reply.Job >= len(seen) {
+				return fmt.Errorf("invalid task receipt: %s", res.Code)
+			}
+			if w.name == "replay" {
+				if reply.Job != 1 {
+					return fmt.Errorf("replay created job %d", reply.Job)
+				}
+			} else if seen[reply.Job].Swap(true) {
+				return fmt.Errorf("duplicate job %d", reply.Job)
 			}
 			return nil
 		}
