@@ -10,19 +10,34 @@ TernSeal 是一个用 Go 编写的请求与响应协议实现。写入后突然�
 
 TernSeal 优先解决 AI Agent 在工作流重启后重复提交工具调用的问题。1.0 聚焦可靠请求、事务回执、断线恢复和性能优化。1.1 规划双向通信与任务进度订阅，2.0 规划流式传输、集群、多语言 SDK 和网关。各阶段的验收条件见[路线图](docs/ROADMAP.md)。当前仍是协议草案。
 
+## AI Agent 任务登记
+
+启动下文的单机服务后，在客户端连续运行两次相同命令。
+
+```powershell
+.\ternseal.exe invoke run-42/step-3 /jobs '{}'
+.\ternseal.exe invoke run-42/step-3 /jobs '{}'
+```
+
+同一份客户端日志会返回相同的票号和任务号。重启后用相同步骤键和原始参数继续即可。换参数会报冲突。若只有票号，`check TICKET` 只查回执，`resume TICKET` 会按已保存的意图继续，可能重发原请求。详见 [Agent 接入、恢复和对账](docs/AGENT.md)。
+
+服务端将任务、计数器和回执一起提交。`RESULT` 代表登记成功，实际工具执行和外部副作用需要下游处理。独立的客户端数据库不共享步骤键。
+
 ## 性能实测
 
-Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。双端持久化包含客户端先保存意图、服务端提交变更和回执、客户端再保存结果。
+Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。读取沿用首轮数据，写入和 Agent 任务采用日志优化后的复测。双端持久化包含客户端先保存意图、服务端提交变更和回执、客户端再保存结果。
 
 | 场景 | 并发 | 成功请求/秒 | P95 延迟 |
 |---|---:|---:|---:|
 | READ 复用连接 | 1 | 5,330 | 0.275 ms |
 | READ 复用连接 | 8 | 17,985 | 1.022 ms |
 | READ 每次重新握手 | 1 | 392 | 3.354 ms |
-| PUT 双端持久化 | 1 | 158 | 7.692 ms |
-| PUT 双端持久化 | 8 | 179 | 55.003 ms |
+| PUT 双端持久化 | 1 | 195 | 6.217 ms |
+| PUT 双端持久化 | 8 | 497 | 20.064 ms |
+| Agent 登记新任务 | 1 | 183 | 6.713 ms |
+| Agent 登记新任务 | 8 | 442 | 21.609 ms |
 
-这些结果只反映当前机器上的短时负载。见[测试环境、完整数据和复测方法](docs/PERFORMANCE.md)及[逐轮 CSV](docs/performance.csv)。
+这些结果只反映当前机器上的短时负载。见[测试环境和复测方法](docs/PERFORMANCE.md)、[优化前后逐轮 CSV](docs/agent-performance.csv)和[首轮 CSV](docs/performance.csv)。
 
 ## 两台机器通信
 
@@ -116,6 +131,7 @@ go get github.com/Xiaoxusheng/ternseal@master
 | `store.Open`、`Store.Handle` | 业务写入与原始回执同事务提交。未提供授权回调时拒绝访问 |
 | `tern.Dial`、`Client.Read` | 一条连接多流并发。TLS 配置须给出 DNS 服务名、可信根和单一客户端身份 |
 | `tern.NewWrite`、`Journal.Prepare`、`Journal.Send` | 为新意图生成 Op，保存原始请求，再发送 |
+| `Journal.Invoke`、`Journal.PrepareOnce`、`Journal.Resume` | 按稳定的工作流步骤键去重，原子保存绑定，按原票号恢复 |
 | `Journal.Check`、`Journal.Stop`、`Journal.Seal` | 断线后查询、离线停止本地重发、在线封存 |
 | `Client.RoundTrip`、`tern.Reference` | 低层接口，调用方自己负责请求持久化、原始条件核验和恢复策略 |
 
@@ -164,6 +180,8 @@ go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 10s ./wire
 | 双端独立生成身份、核对指纹、拒绝错误证书和地址 | `TestPairedCLI`、`TestLANAddressScope`、`TestPairedHandshake` |
 | [32 个字节向量](testdata/tern-vectors.json)、分片、FIN、边界和非法格式 | `wire.TestVectors`、`TestReceiveFinAndReset`、`TestExactLimits`、`TestIJSON` |
 | 服务端已提交但客户端未收到响应，关闭两端后重开数据库和同一端口 | `TestLostResponseAndRestart` |
+| Agent 同步骤并发、静默掉线、丢回执、丢票号及停止与查询竞争 | `TestConcurrentAgentStep`、`TestInvokeLostReply`、`TestResumeStopDuringCheck` |
+| 回执写入失败时任务回滚、并发封存后重开数据库 | `TestAgentReceiptWriteFailureRollsBackJob`、`TestAgentReceiptRaceAndReopen` |
 | 两连接共 100 份相同 CALL，业务计数只增加一次 | `TestConcurrentConnections` |
 | 1 MiB 跨流控窗口传输、条件变更与旧版本回放 | `TestLargeBodyConditionalAndReplay` |
 | 部分上传时提前拒绝，非法流隔离，错误身份与 ALPN 拒绝 | `TestStreamBoundaries`、`TestRejectInvalidHandshake` |
