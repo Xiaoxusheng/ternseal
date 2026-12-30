@@ -1,6 +1,6 @@
 # TernSeal 燕鸥封签
 
-[Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[路线图](docs/ROADMAP.md)　[局域网配对](docs/LAN.md)　[性能报告](docs/PERFORMANCE.md)
+[Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[路线图](docs/ROADMAP.md)　[局域网配对](docs/LAN.md)　[文件传输](docs/FILES.md)　[性能报告](docs/PERFORMANCE.md)
 
 TernSeal 是面向内网服务的可靠写入协议，提供 Go 实现。写入后突然断网，客户端可以用 `CHECK` 查回原始回执。如果决定放弃，`SEAL` 会返回已提交的结果，或阻止尚未执行的请求在稍后生效。
 
@@ -48,7 +48,18 @@ Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。
 
 ## 两台机器通信
 
-请从 [局域网配对指南](docs/LAN.md) 开始。服务端执行 `init-server`，客户端执行 `init-client`，双方只交换公开证书、核对指纹并执行 `pair`。默认单机目录仍仅限回环。局域网版本支持一对一配对，需使用独立目录和显式的私网地址。
+请从 [局域网配对指南](docs/LAN.md) 开始。服务端执行 `init-server`，客户端执行 `init-client`，双方只交换公开证书、核对指纹并执行 `pair`。默认单机目录仍仅限回环。局域网模式默认只信任主客户端，可显式添加最多 15 个只读或读写成员。组内共享资源，各成员只能查自己的回执。更改配对后需要重启服务。
+
+## 传送视频和其他文件
+
+在已经配对的两端，服务端运行 `ternseal -addr 192.168.1.20:7443 serve-files`。把示例地址换成服务端的局域网地址，客户端按顺序执行以下命令。
+
+```sh
+./ternseal -addr 192.168.1.20:7443 upload clip.mp4
+./ternseal -addr 192.168.1.20:7443 download MANIFEST_ID received.mp4
+```
+
+将 `MANIFEST_ID` 换成上传结果的 `id`。文件模式每块最多 1 MiB，单文件上限 4 GiB。中断后重跑相同命令即可续传。下载校验完整内容且拒绝覆盖已有文件。只用于可信组内的文件传输，尚不支持直播或自动回收分块。详见[本机试用和传输限制](docs/FILES.md)。
 
 ## 从源码构建
 
@@ -105,7 +116,7 @@ $v3 = .\ternseal.exe -match $v2.version put $path 12 | ConvertFrom-Json
 
 `check` 返回 `STORED` 和 `$v2.version`。使用旧版本 v1 的写入返回 `STALE`。最后的 `read` 返回 `VALUE`、`$v3.version` 和当前值 `12`。这些回执只能确认服务端保存了配置，实际进程是否应用还需另行确认。
 
-`PUT` 不带 `-match` 时允许整体覆盖。传文件使用 `-format bytes -file .\photo.bin put /photo`，读取二进制时 CLI 输出 Base64。单条正文最大 1 MiB。
+`PUT` 不带 `-match` 时允许整体覆盖。普通服务存放小文件可使用 `-format bytes -file .\photo.bin put /photo`，读取二进制时 CLI 输出 Base64。单条正文最大 1 MiB。
 
 ### 任务登记与恢复
 
