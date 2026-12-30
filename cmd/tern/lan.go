@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/Xiaoxusheng/ternseal/internal/lanpki"
 )
@@ -70,7 +72,7 @@ func initializeLAN(dir, role string) error {
 		return err
 	}
 	if role == "server" {
-		db, err := openStore(dir, role, false)
+		db, err := openStore(dir, role, false, nil)
 		if err != nil {
 			return err
 		}
@@ -93,5 +95,44 @@ func showIdentity(dir, role string) error {
 	fmt.Println("Public certificate:", path)
 	fmt.Println("SHA-256:", fp)
 	fmt.Println("Send only the .crt file. Confirm this fingerprint through another trusted channel.")
+	return nil
+}
+
+func manageClients(o options, cmd string, args []string) error {
+	if o.role != "server" {
+		return errors.New("use a LAN server identity directory")
+	}
+	switch {
+	case cmd == "clients" && len(args) == 0:
+		_, clients, err := lanpki.ServerWithClients(o.dir)
+		if err != nil {
+			return err
+		}
+		slices.SortFunc(clients[1:], func(a, b lanpki.Grant) int {
+			return strings.Compare(a.Fingerprint, b.Fingerprint)
+		})
+		fmt.Println("Configured for the next server start:")
+		for _, g := range clients {
+			kind := "additional"
+			if g.Primary {
+				kind = "primary"
+			}
+			fmt.Println(kind, g.Mode, g.Fingerprint)
+		}
+		return nil
+	case cmd == "pair-client" && len(args) == 3:
+		if err := lanpki.PairClient(o.dir, args[0], args[1], args[2]); err != nil {
+			return err
+		}
+		fmt.Println("Shared all resources with", args[2], "as", args[0])
+	case cmd == "unpair-client" && len(args) == 1:
+		if err := lanpki.UnpairClient(o.dir, args[0]); err != nil {
+			return err
+		}
+		fmt.Println("Removed additional client", args[0])
+	default:
+		return errors.New(usage)
+	}
+	fmt.Println("Restart the server to apply changes. Running connections and permissions are unchanged.")
 	return nil
 }

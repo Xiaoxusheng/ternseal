@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -31,6 +32,10 @@ const usage = `ternseal [options] command [args]
   init-client            create the LAN client identity
   fingerprint            show this machine's public certificate and fingerprint
   pair PEER.crt SHA256   trust the other machine after checking its fingerprint
+  pair-client ACCESS PEER.crt SHA256
+                         add a shared LAN client (read-only or read-write)
+  unpair-client SHA256   remove an additional LAN client
+  clients                list LAN clients configured for the next server start
   serve                  listen on the specified local UDP address
   read PATH              read a resource
   put PATH DATA          store text, binary or JSON
@@ -91,6 +96,10 @@ func run(ctx context.Context, o options, args []string) error {
 	o.role = role
 	if err = validateEndpoint(o.addr, role); err != nil {
 		return err
+	}
+	switch cmd {
+	case "pair-client", "unpair-client", "clients":
+		return manageClients(o, cmd, args)
 	}
 	if cmd == "pair" && len(args) == 2 {
 		if role == "" {
@@ -337,20 +346,24 @@ func dial(ctx context.Context, o options) (*tern.Client, error) {
 	return tern.Dial(ctx, o.addr, cfg)
 }
 
-func openStore(dir, role string, groupCommit bool) (*store.Store, error) {
-	service, tenant, principal := "local-tern-demo", "demo", localpki.ClientName
+func openStore(dir, role string, groupCommit bool, clients lanpki.Clients) (*store.Store, error) {
+	service := "local-tern-demo"
 	if role == "server" {
 		fp, err := lanpki.Fingerprint(filepath.Join(dir, "server.crt"))
 		if err != nil {
 			return nil, err
 		}
-		service, tenant, principal = "ternseal-lan-"+fp, "paired", lanpki.ClientName
+		service = "ternseal-lan-" + fp
 	}
 	return store.Open(filepath.Join(dir, "server.db"), store.Options{
 		Service:     service,
 		GroupCommit: groupCommit,
-		Authorize: func(id store.Identity, _ wire.Message) bool {
-			return id.Tenant == tenant && id.Principal == principal
+		Authorize: func(id store.Identity, req wire.Message) bool {
+			if role != "server" {
+				return id.Tenant == "demo" && id.Principal == localpki.ClientName
+			}
+			access := clients.Access(id.Principal)
+			return id.Tenant == "paired" && (access == lanpki.ReadWrite || access == lanpki.ReadOnly && req.Code == wire.Read)
 		},
 	})
 }
@@ -364,7 +377,7 @@ func initialize(dir string) error {
 	if err := localpki.Generate(dir); err != nil {
 		return err
 	}
-	db, err := openStore(dir, "", false)
+	db, err := openStore(dir, "", false, nil)
 	if err != nil {
 		return err
 	}
@@ -372,29 +385,37 @@ func initialize(dir string) error {
 }
 
 func listen(o options) (*tern.Server, *store.Store, error) {
-	load, host, tenant, clientName := localpki.Server, localpki.Host, "demo", localpki.ClientName
+	var cfg *tls.Config
+	var clients lanpki.Clients
+	var err error
+	host, tenant := localpki.Host, "demo"
 	if o.role == "server" {
-		load, host, tenant, clientName = lanpki.Server, lanpki.Host, "paired", lanpki.ClientName
+		host, tenant = lanpki.Host, "paired"
+		cfg, clients, err = lanpki.ServerWithClients(o.dir)
+	} else {
+		cfg, err = localpki.Server(o.dir)
 	}
-	cfg, err := load(o.dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	if _, err = os.Stat(filepath.Join(o.dir, "server.db")); err != nil {
 		return nil, nil, err
 	}
-	db, err := openStore(o.dir, o.role, o.groupCommit)
+	db, err := openStore(o.dir, o.role, o.groupCommit, clients)
 	if err != nil {
 		return nil, nil, err
 	}
 	s, err := tern.Listen(o.addr, host, cfg, func(ctx context.Context, peer *x509.Certificate, req wire.Message) wire.Message {
-		if len(peer.DNSNames) != 1 || peer.DNSNames[0] != clientName || time.Now().After(peer.NotAfter) {
+		principal := localpki.ClientName
+		if o.role == "server" {
+			principal = clients.Principal(peer)
+		} else if len(peer.DNSNames) != 1 || peer.DNSNames[0] != principal || time.Now().After(peer.NotAfter) {
 			return wire.Message{Code: wire.Denied}
 		}
 		if ctx.Err() != nil {
 			return wire.Message{Code: wire.Unavailable}
 		}
-		return db.Handle(store.Identity{Tenant: tenant, Principal: peer.DNSNames[0]}, req)
+		return db.Handle(store.Identity{Tenant: tenant, Principal: principal}, req)
 	})
 	if err != nil {
 		db.Close()
