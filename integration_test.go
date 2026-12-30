@@ -26,6 +26,8 @@ type testNet struct {
 	ctx         context.Context
 	tls         *tls.Config
 	groupCommit bool
+	store       *store.Store
+	dbName      string
 }
 
 func lab(t *testing.T) *testNet {
@@ -45,16 +47,17 @@ func labFor(t *testing.T, timeout time.Duration) *testNet {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	t.Cleanup(cancel)
-	return &testNet{dir: dir, addr: "127.0.0.1:0", ctx: ctx, tls: cfg}
+	return &testNet{dir: dir, addr: "127.0.0.1:0", ctx: ctx, tls: cfg, dbName: "server.db"}
 }
 func (n *testNet) start(t *testing.T, hook func(context.Context, wire.Message, wire.Message) wire.Message) func() {
 	t.Helper()
-	db, err := store.Open(filepath.Join(n.dir, "server.db"), store.Options{Service: "test",
+	db, err := store.Open(filepath.Join(n.dir, n.dbName), store.Options{Service: "test",
 		GroupCommit: n.groupCommit,
 		Authorize:   func(id store.Identity, _ wire.Message) bool { return id.Principal == localpki.ClientName }})
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.store = db
 	cfg, err := localpki.Server(n.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +129,17 @@ func expect(t *testing.T, m wire.Message, e error, code wire.Code) {
 // 业务和回执已提交，但服务器尚未发出任何响应字节时断开连接。
 // 客户端、服务端均关闭重开数据库，并通过新握手查询原结果。
 func TestLostResponseAndRestart(t *testing.T) {
+	testLostResponse(t, false)
+}
+
+func TestLostResponseAndRestore(t *testing.T) {
+	testLostResponse(t, true)
+}
+
+func testLostResponse(t *testing.T, restore bool) {
+	t.Helper()
 	n := lab(t)
+	n.groupCommit = restore
 	committed := make(chan wire.Message, 1)
 	stop := n.start(t, func(ctx context.Context, req, res wire.Message) wire.Message {
 		if req.Code == wire.Call {
@@ -154,9 +167,24 @@ func TestLostResponseAndRestart(t *testing.T) {
 	if err = <-result; err == nil {
 		t.Fatal("response unexpectedly delivered")
 	}
+	// 试验中没有其他写入方。提交已确认且响应丢失，此时固定库外记录。
+	var record store.SnapshotRecord
+	snapshot := filepath.Join(n.dir, "snapshot.db")
+	if restore {
+		record, err = n.store.Backup(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	stop()
 	if err = j.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if restore {
+		n.dbName = "restored.db"
+		if err = store.RestoreSnapshot(snapshot, filepath.Join(n.dir, n.dbName), record); err != nil {
+			t.Fatal(err)
+		}
 	}
 	n.start(t, nil)
 	c, j = n.client(t), n.journal(t)
