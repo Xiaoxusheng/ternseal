@@ -1,0 +1,381 @@
+// Command tern runs TernSeal, the Tern/1 loopback and paired LAN CLI.
+package main
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"time"
+
+	"github.com/Xiaoxusheng/ternseal"
+	"github.com/Xiaoxusheng/ternseal/internal/lanpki"
+	"github.com/Xiaoxusheng/ternseal/internal/localpki"
+	"github.com/Xiaoxusheng/ternseal/store"
+	"github.com/Xiaoxusheng/ternseal/wire"
+)
+
+const usage = `ternseal [options] command [args]
+  demo                   run a temporary QUIC server and client (default)
+  init                   initialize a loopback-only demo
+  init-server            create the LAN server identity and database
+  init-client            create the LAN client identity
+  fingerprint            show this machine's public certificate and fingerprint
+  pair PEER.crt SHA256   trust the other machine after checking its fingerprint
+  serve                  listen on the specified local UDP address
+  read PATH              read a resource
+  put PATH DATA          store text, binary or JSON
+  delete PATH            delete a resource
+  call /jobs JSON        register a job
+  prepare /jobs JSON     save the CALL locally without sending
+  send TICKET            send the pending original bytes
+  check TICKET           fetch the original receipt
+  result TICKET          read a previously saved local receipt offline
+  seal TICKET            resolve or prevent a pending operation
+  list                   show local ticket states
+Options must precede the command.`
+
+type options struct{ dir, addr, match, format, input, role string }
+
+func main() {
+	var o options
+	flag.StringVar(&o.dir, "dir", ".tern", "private state directory for one identity")
+	flag.StringVar(&o.addr, "addr", "127.0.0.1:7443", "loopback or paired private LAN IP:port")
+	flag.StringVar(&o.match, "match", "", "expected version in hex, or new for create-only PUT")
+	flag.StringVar(&o.format, "format", "", "text, json, bytes (default text for PUT, json for CALL)")
+	flag.StringVar(&o.input, "file", "", "read body from file instead of DATA")
+	flag.Usage = func() { fmt.Fprintln(os.Stderr, usage); flag.PrintDefaults() }
+	flag.Parse()
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	err := run(ctx, o, flag.Args())
+	cancel()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, o options, args []string) error {
+	if len(args) == 0 {
+		args = []string{"demo"}
+	}
+	cmd, args := args[0], args[1:]
+	if o.match != "" && cmd != "put" && cmd != "delete" {
+		return errors.New("-match only supports put/delete")
+	}
+	if (o.input != "" || o.format != "") && cmd != "put" && cmd != "call" && cmd != "prepare" {
+		return errors.New("unexpected body options")
+	}
+	role, err := readRole(o.dir)
+	if err != nil {
+		return err
+	}
+	o.role = role
+	if err = validateEndpoint(o.addr, role); err != nil {
+		return err
+	}
+	if cmd == "pair" && len(args) == 2 {
+		if role == "" {
+			return errors.New("run init-server or init-client in a fresh directory first")
+		}
+		if err := lanpki.Pair(o.dir, role, args[0], args[1]); err != nil {
+			return err
+		}
+		fmt.Println("Paired", role, "with verified peer certificate")
+		return nil
+	}
+	if len(args) == 0 {
+		switch cmd {
+		case "demo":
+			return demo(ctx)
+		case "init":
+			return initialize(o.dir)
+		case "init-server", "init-client":
+			return initializeLAN(o.dir, cmd[len("init-"):])
+		case "fingerprint":
+			return showIdentity(o.dir, role)
+		case "serve":
+			if role == "client" {
+				return errors.New("client identity cannot serve")
+			}
+			return serve(ctx, o)
+		case "list":
+			if role == "server" {
+				return errors.New("use the client state directory")
+			}
+			j, err := openJournal(o.dir)
+			if err != nil {
+				return err
+			}
+			defer j.Close()
+			items, err := j.List()
+			if err != nil {
+				return err
+			}
+			for _, it := range items {
+				fmt.Println(it.Ticket, it.Method, it.State)
+			}
+			return nil
+		}
+	}
+	if len(args) < 1 {
+		return errors.New(usage)
+	}
+	if role == "server" {
+		return errors.New("use the client state directory")
+	}
+	target := args[0]
+	var req wire.Message
+	switch cmd {
+	case "put", "delete", "call", "prepare":
+		req, err = makeRequest(cmd, args, o)
+		if err != nil {
+			return err
+		}
+	case "send", "check", "seal", "read", "result":
+		if len(args) != 1 {
+			return errors.New(usage)
+		}
+	default:
+		return errors.New(usage)
+	}
+
+	if cmd == "result" || cmd == "seal" {
+		j, err := openJournal(o.dir)
+		if err != nil {
+			return err
+		}
+		if cmd == "result" {
+			defer j.Close()
+			m, ok, e := j.Result(target)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				return errors.New("no final local receipt, use check")
+			}
+			return output(target, m, nil)
+		}
+		// 即使服务端离线或握手失败，放弃重发的决定仍须保存。
+		if err = errors.Join(j.Stop(target), j.Close()); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	c, err := dial(ctx, o)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if cmd == "read" {
+		res, err := c.Read(ctx, target)
+		return output("", res, err)
+	}
+	j, err := openJournal(o.dir)
+	if err != nil {
+		return err
+	}
+	defer j.Close()
+	var res wire.Message
+	id := target
+	switch cmd {
+	case "check":
+		res, err = j.Check(ctx, c, id)
+	case "seal":
+		res, err = j.Seal(ctx, c, id)
+	case "send":
+		res, err = j.Send(ctx, c, id)
+	default:
+		id, err = j.Prepare(c, req)
+		if err != nil {
+			return err
+		}
+		if cmd == "prepare" {
+			return json.NewEncoder(os.Stdout).Encode(map[string]string{"ticket": id, "state": "PENDING"})
+		}
+		res, err = j.Send(ctx, c, id)
+	}
+	return output(id, res, err)
+}
+
+func output(id string, res wire.Message, err error) error {
+	if err != nil {
+		if id != "" {
+			return fmt.Errorf("ticket %s: %w", id, err)
+		}
+		return err
+	}
+	out := map[string]any{"code": res.Code.String()}
+	if id != "" {
+		out["ticket"] = id
+	}
+	if b := res.Fields[wire.Version]; len(b) > 0 {
+		out["version"] = hex.EncodeToString(b)
+	}
+	if f := res.Fields[wire.Format]; len(f) > 0 {
+		switch f[0] {
+		case 1:
+			out["base64"] = base64.StdEncoding.EncodeToString(res.Body)
+		case 2:
+			out["text"] = string(res.Body)
+		case 3:
+			out["json"] = json.RawMessage(res.Body)
+		}
+	}
+	if err = json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		return err
+	}
+	if res.Code.IsAttemptError() {
+		return fmt.Errorf("server returned %s", res.Code)
+	}
+	return nil
+}
+
+func makeRequest(cmd string, args []string, o options) (wire.Message, error) {
+	method := map[string]wire.Code{"put": wire.Put, "delete": wire.Delete, "call": wire.Call, "prepare": wire.Call}[cmd]
+	var body, match []byte
+	var err error
+	if o.match == "new" {
+		match = make([]byte, 16)
+	} else if o.match != "" {
+		match, err = hex.DecodeString(o.match)
+		if err != nil || len(match) != 16 {
+			return wire.Message{}, errors.New("expected 16-byte hex version")
+		}
+	}
+	if method == wire.Delete {
+		if len(args) != 1 {
+			return wire.Message{}, errors.New(usage)
+		}
+		return tern.NewWrite(method, args[0], 0, nil, match)
+	}
+	if o.input != "" {
+		if len(args) != 1 {
+			return wire.Message{}, errors.New("do not combine -file and inline data")
+		}
+		f, err := os.Open(o.input)
+		if err != nil {
+			return wire.Message{}, err
+		}
+		defer f.Close()
+		body, err = io.ReadAll(io.LimitReader(f, wire.MaxBody+1))
+		if err != nil {
+			return wire.Message{}, err
+		}
+	} else {
+		if len(args) != 2 {
+			return wire.Message{}, errors.New(usage)
+		}
+		body = []byte(args[1])
+	}
+	if o.format == "" {
+		o.format = "text"
+		if method == wire.Call {
+			o.format = "json"
+		}
+	}
+	format := map[string]byte{"bytes": 1, "text": 2, "json": 3}[o.format]
+	if format == 0 {
+		return wire.Message{}, errors.New("unknown body format")
+	}
+	return tern.NewWrite(method, args[0], format, body, match)
+}
+
+func openJournal(dir string) (*tern.Journal, error) {
+	return tern.OpenJournal(filepath.Join(dir, "client.db"))
+}
+
+func dial(ctx context.Context, o options) (*tern.Client, error) {
+	load := localpki.Client
+	if o.role == "client" {
+		load = lanpki.Client
+	}
+	cfg, err := load(o.dir)
+	if err != nil {
+		return nil, err
+	}
+	return tern.Dial(ctx, o.addr, cfg)
+}
+
+func openStore(dir, role string) (*store.Store, error) {
+	service, tenant, principal := "local-tern-demo", "demo", localpki.ClientName
+	if role == "server" {
+		fp, err := lanpki.Fingerprint(filepath.Join(dir, "server.crt"))
+		if err != nil {
+			return nil, err
+		}
+		service, tenant, principal = "ternseal-lan-"+fp, "paired", lanpki.ClientName
+	}
+	return store.Open(filepath.Join(dir, "server.db"), store.Options{
+		Service: service,
+		Authorize: func(id store.Identity, _ wire.Message) bool {
+			return id.Tenant == tenant && id.Principal == principal
+		},
+	})
+}
+
+func initialize(dir string) error {
+	for _, name := range []string{"server.db", "client.db", "lan-role"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot initialize over %s", name)
+		}
+	}
+	if err := localpki.Generate(dir); err != nil {
+		return err
+	}
+	db, err := openStore(dir, "")
+	if err != nil {
+		return err
+	}
+	return db.Close()
+}
+
+func listen(o options) (*tern.Server, *store.Store, error) {
+	load, host, tenant, clientName := localpki.Server, localpki.Host, "demo", localpki.ClientName
+	if o.role == "server" {
+		load, host, tenant, clientName = lanpki.Server, lanpki.Host, "paired", lanpki.ClientName
+	}
+	cfg, err := load(o.dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err = os.Stat(filepath.Join(o.dir, "server.db")); err != nil {
+		return nil, nil, err
+	}
+	db, err := openStore(o.dir, o.role)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, err := tern.Listen(o.addr, host, cfg, func(ctx context.Context, peer *x509.Certificate, req wire.Message) wire.Message {
+		if len(peer.DNSNames) != 1 || peer.DNSNames[0] != clientName || time.Now().After(peer.NotAfter) {
+			return wire.Message{Code: wire.Denied}
+		}
+		if ctx.Err() != nil {
+			return wire.Message{Code: wire.Unavailable}
+		}
+		return db.Handle(store.Identity{Tenant: tenant, Principal: peer.DNSNames[0]}, req)
+	})
+	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	return s, db, nil
+}
+
+func serve(ctx context.Context, o options) error {
+	s, db, err := listen(o)
+	if err != nil {
+		return err
+	}
+	fmt.Println(tern.ALPN, "listening on", s.Addr())
+	return errors.Join(s.Serve(ctx), db.Close())
+}

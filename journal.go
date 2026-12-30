@@ -1,0 +1,272 @@
+package tern
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/Xiaoxusheng/ternseal/wire"
+	bolt "go.etcd.io/bbolt"
+)
+
+// Journal 是调用端的持久意图日志。每个进程只打开一次，允许并发使用。
+type Journal struct{ db *bolt.DB }
+
+var intents = []byte("tern/1-d01/client")
+
+type Intent struct {
+	Ticket string
+	Method wire.Code
+	State  string
+}
+
+type entry struct {
+	Scope    [32]byte
+	Original []byte
+	Stopping bool
+	Review   bool
+	Final    []byte
+}
+
+// OpenJournal 打开客户端专用文件。日志含请求正文，请勿放入公共目录。
+func OpenJournal(path string) (*Journal, error) {
+	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		return nil, err
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		if k, _ := tx.Cursor().First(); k != nil && tx.Bucket(intents) == nil {
+			return errors.New("tern: not a client journal")
+		}
+		_, err := tx.CreateBucketIfNotExists(intents)
+		return err
+	})
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Journal{db}, nil
+}
+
+func (j *Journal) Close() error { return j.db.Close() }
+
+func ticket(m wire.Message) string {
+	sum := sha256.Sum256(m.Fields[wire.Op])
+	return hex.EncodeToString(sum[:10])
+}
+
+func (e entry) save(b *bolt.Bucket, id string) error {
+	raw, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	return b.Put([]byte(id), raw)
+}
+
+func load(b *bolt.Bucket, id string) (entry, wire.Message, error) {
+	var e entry
+	raw := b.Get([]byte(id))
+	if raw == nil {
+		return e, wire.Message{}, errors.New("tern: unknown ticket")
+	}
+	if err := json.Unmarshal(raw, &e); err != nil {
+		return e, wire.Message{}, err
+	}
+	req, err := wire.Decode(e.Original)
+	if err != nil || req.Code < wire.Put || req.Code > wire.Call || ticket(req) != id {
+		return e, wire.Message{}, errors.New("tern: invalid journal record")
+	}
+	return e, req, nil
+}
+
+// Prepare 先落盘再返回本地票号。调用方应保存票号，用 Send 发出原请求。
+func (j *Journal) Prepare(c *Client, req wire.Message) (string, error) {
+	if req.Code < wire.Put || req.Code > wire.Call {
+		return "", errors.New("tern: only original writes can be journaled")
+	}
+	raw, err := wire.Encode(req)
+	if err != nil {
+		return "", err
+	}
+	id := ticket(req)
+	err = j.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(intents)
+		if b.Get([]byte(id)) != nil {
+			prev, _, err := load(b, id)
+			if err != nil {
+				return err
+			}
+			if prev.Scope != c.scope || !bytes.Equal(prev.Original, raw) {
+				return errors.New("tern: conflicting intent")
+			}
+			return nil
+		}
+		return (entry{Scope: c.scope, Original: raw}).save(b, id)
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// List 仅列票号、方法和状态，不输出正文、操作号或身份。
+func (j *Journal) List() ([]Intent, error) {
+	out := []Intent{}
+	err := j.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(intents)
+		return b.ForEach(func(k, _ []byte) error {
+			e, req, err := load(b, string(k))
+			if err != nil {
+				return err
+			}
+			state := "PENDING"
+			if e.Stopping {
+				state = "STOPPING"
+			}
+			if e.Review {
+				state = "REVIEW"
+			}
+			if len(e.Final) > 0 {
+				m, err := wire.Decode(e.Final)
+				if err != nil {
+					return err
+				}
+				state = "DONE/" + m.Code.String()
+			}
+			out = append(out, Intent{Ticket: string(k), Method: req.Code, State: state})
+			return nil
+		})
+	})
+	return out, err
+}
+
+// Result 读取本地保存的终态，不连接服务器。ok 为 false 时仍需查询或对账。
+func (j *Journal) Result(id string) (m wire.Message, ok bool, err error) {
+	err = j.db.View(func(tx *bolt.Tx) error {
+		e, req, err := load(tx.Bucket(intents), id)
+		if err != nil || len(e.Final) == 0 {
+			return err
+		}
+		m, err = wire.Decode(e.Final)
+		if err != nil || m.Code.IsAttemptError() || wire.ValidateResponse(req, m) != nil {
+			return errors.New("tern: corrupt local result")
+		}
+		ok = true
+		return nil
+	})
+	return
+}
+
+// Stop 只在本地禁止原请求再次发送。它允许离线调用，随后必须联网 Seal 才能确认结果。
+func (j *Journal) Stop(id string) error {
+	return j.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(intents)
+		e, _, err := load(b, id)
+		if err != nil {
+			return err
+		}
+		if e.Stopping || len(e.Final) > 0 {
+			return nil
+		}
+		e.Stopping = true
+		return e.save(b, id)
+	})
+}
+
+// Send 提交或原样重发未决请求。禁止重发已进入停止流程或已有终态的操作。
+func (j *Journal) Send(ctx context.Context, c *Client, id string) (wire.Message, error) {
+	return j.attempt(ctx, c, id, 0)
+}
+
+// Check 从当前服务器查询，结果仍须匹配原始条件。
+func (j *Journal) Check(ctx context.Context, c *Client, id string) (wire.Message, error) {
+	return j.attempt(ctx, c, id, wire.Check)
+}
+
+// Seal 在发包前持久化 STOPPING，即使进程退出也不能再发原请求。
+func (j *Journal) Seal(ctx context.Context, c *Client, id string) (wire.Message, error) {
+	return j.attempt(ctx, c, id, wire.Seal)
+}
+
+func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire.Code) (wire.Message, error) {
+	var original wire.Message
+	err := j.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(intents)
+		e, req, err := load(b, id)
+		if err != nil {
+			return err
+		}
+		if e.Scope != c.scope {
+			return errors.New("tern: service or client identity changed")
+		}
+		original = req
+		if action == 0 && (e.Stopping || e.Review || len(e.Final) > 0) {
+			return errors.New("tern: cannot resend, use CHECK")
+		}
+		if action == wire.Seal && !e.Stopping && len(e.Final) == 0 {
+			e.Stopping = true
+			return e.save(b, id)
+		}
+		return nil
+	})
+	if err != nil {
+		return wire.Message{}, err
+	}
+	send := original
+	if action != 0 {
+		send, err = Reference(original, action)
+		if err != nil {
+			return wire.Message{}, err
+		}
+	}
+	res, err := c.RoundTrip(ctx, send)
+	if err != nil {
+		return wire.Message{}, err
+	}
+	if res.Code == wire.Conflict || (res.Code == wire.Expired && action != 0) {
+		err = j.db.Update(func(tx *bolt.Tx) error {
+			b := tx.Bucket(intents)
+			e, _, err := load(b, id)
+			if err != nil || len(e.Final) > 0 {
+				return err
+			}
+			e.Review = true
+			return e.save(b, id)
+		})
+		return res, err
+	}
+	if res.Code.IsAttemptError() || res.Code == wire.Unseen {
+		return res, nil
+	}
+	if err = wire.ValidateResponse(original, res); err != nil {
+		return wire.Message{}, fmt.Errorf("tern: invalid receipt: %w", err)
+	}
+	final, err := wire.Encode(res)
+	if err != nil {
+		return wire.Message{}, err
+	}
+	err = j.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(intents)
+		e, _, err := load(b, id)
+		if err != nil {
+			return err
+		}
+		if len(e.Final) > 0 {
+			if !bytes.Equal(e.Final, final) {
+				return errors.New("tern: inconsistent final receipts")
+			}
+			return nil
+		}
+		e.Final = final
+		return e.save(b, id)
+	})
+	if err != nil {
+		return wire.Message{}, fmt.Errorf("tern: persist result: %w", err)
+	}
+	return res, nil
+}
