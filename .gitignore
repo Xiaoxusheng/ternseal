@@ -1,4 +1,5 @@
 .tern/
+.live-demo/
 lan-role
 ternseal
 *.pem

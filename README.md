@@ -1,6 +1,6 @@
 # TernSeal 燕鸥封签
 
-[Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[路线图](docs/ROADMAP.md)　[局域网配对](docs/LAN.md)　[文件传输](docs/FILES.md)　[性能报告](docs/PERFORMANCE.md)
+[Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[路线图](docs/ROADMAP.md)　[局域网配对](docs/LAN.md)　[实时通信](docs/LIVE.md)　[文件传输](docs/FILES.md)　[性能报告](docs/PERFORMANCE.md)
 
 TernSeal 是面向内网服务的可靠写入协议，提供 Go 实现。写入后突然断网，客户端可以用 `CHECK` 查回原始回执。如果决定放弃，`SEAL` 会返回已提交的结果，或阻止尚未执行的请求在稍后生效。
 
@@ -8,7 +8,7 @@ TernSeal 是面向内网服务的可靠写入协议，提供 Go 实现。写入�
 
 ## 发展方向
 
-1.0 聚焦可靠请求、事务回执、断线恢复和性能优化，以配置变更和任务登记为首批用例。1.1 规划双向通信和事件订阅，2.0 规划流式传输、集群、多语言 SDK 和网关。各阶段的验收条件见[路线图](docs/ROADMAP.md)。当前仍是协议草案。
+1.0 聚焦可靠请求、事务回执、断线恢复和性能优化，以配置变更和任务登记为首批用例。1.1 的双向通信与消息订阅、2.0 的视频流转发已有独立试验模式。各阶段的验收条件见[路线图](docs/ROADMAP.md)。当前仍是协议草案。
 
 ## 性能实测
 
@@ -50,6 +50,23 @@ Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。
 
 请从 [局域网配对指南](docs/LAN.md) 开始。服务端执行 `init-server`，客户端执行 `init-client`，双方只交换公开证书、核对指纹并执行 `pair`。默认单机目录仍仅限回环。局域网模式默认只信任主客户端，可显式添加最多 15 个只读或读写成员。组内共享资源，各成员只能查自己的回执。更改配对后需要重启服务。
 
+## 双向聊天、消息订阅和视频直播
+
+在新的私有目录里，打开三个 PowerShell 窗口。第一个窗口只需初始化一次，然后启动实时服务。
+
+```powershell
+.\ternseal.exe -dir .live-demo init
+.\ternseal.exe -dir .live-demo -addr 127.0.0.1:7444 serve-live
+```
+
+另外两个窗口分别执行同一条命令。等两边都出现 `READY` 后，在任意一边输入一行文字并回车，两个窗口都能收到这条消息及其游标。
+
+```powershell
+.\ternseal.exe -dir .live-demo -addr 127.0.0.1:7444 chat room
+```
+
+`publish` 和 `subscribe` 可用于发布消息和从游标续读。`stream` 和 `watch` 可配合 FFmpeg 边推边播，直播内容只在内存里转发。实时模式使用独立的 `tern-live/1-d01` 和 UDP 端口，普通写入不会自动发布消息。详见[实时模式指南](docs/LIVE.md)。
+
 ## 传送视频和其他文件
 
 在已经配对的两端，服务端运行 `ternseal -addr 192.168.1.20:7443 serve-files`。把示例地址换成服务端的局域网地址，客户端按顺序执行以下命令。
@@ -59,7 +76,7 @@ Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。
 ./ternseal -addr 192.168.1.20:7443 download MANIFEST_ID received.mp4
 ```
 
-将 `MANIFEST_ID` 换成上传结果的 `id`。文件模式每块最多 1 MiB，单文件上限 4 GiB。中断后重跑相同命令即可续传。下载校验完整内容且拒绝覆盖已有文件。只用于可信组内的文件传输，尚不支持直播或自动回收分块。详见[本机试用和传输限制](docs/FILES.md)。
+将 `MANIFEST_ID` 换成上传结果的 `id`。文件模式每块最多 1 MiB，单文件上限 4 GiB。中断后重跑相同命令即可续传。下载校验完整内容且拒绝覆盖已有文件。只用于可信组内的文件传输，尚不支持自动回收分块。详见[本机试用和传输限制](docs/FILES.md)。
 
 ## 从源码构建
 
@@ -165,6 +182,7 @@ go get github.com/Xiaoxusheng/ternseal@master
 | `tern.Listen`、`Server.Serve` | 配置 QUIC 和双向验证，接纳流并调用处理器，取消上下文后等待处理器退出 |
 | `store.Open`、`Store.Handle` | 业务写入与原始回执同事务提交。未提供授权回调时拒绝访问 |
 | `tern.Dial`、`Client.Read` | 一条连接多流并发。TLS 配置须给出 DNS 服务名、可信根和单一客户端身份 |
+| `live.Listen`、`live.Dial` | [实时模式](docs/LIVE.md)下复用连接发布和订阅消息、推流和观看。使用独立的消息历史库 |
 | `tern.NewWrite`、`Journal.Prepare`、`Journal.Send` | 为新意图生成 Op，保存原始请求，再发送 |
 | `tern.OpenJournalWithOptions` | 用 `JournalOptions.MaxBatchDelay` 调整并发日志合并的等待时间，默认 1 ms |
 | `Journal.Invoke`、`Journal.PrepareOnce`、`Journal.Resume` | 按稳定的工作流步骤键去重，原子保存绑定，按原票号恢复 |
@@ -228,21 +246,21 @@ go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 10s ./wire
 
 ### 与 HTTP 和 WebSocket 的互通
 
-Tern/1 采用客户端发起的请求与响应模型。客户端可在同一连接上并行打开多条 QUIC 双向流，每条流各承载一个请求和一个响应。当前版本没有服务端主动开流、事件订阅或持续推送。
+Tern/1 采用客户端发起的请求与响应模型。客户端可在同一连接上并行打开多条 QUIC 双向流，每条流各承载一个请求和一个响应。实时模式在客户端打开的订阅流或观看流上持续推送数据。两种模式均由客户端发起连接和开流。
 
 | 场景 | 当前可行的做法 |
 |---|---|
 | 两端都能改造的内网 API | 资源读写可映射到 `READ`、`PUT`、`DELETE`，提交任务可使用 `CALL`。每个方向的正文上限为 1 MiB。 |
 | 浏览器、现有 HTTP 客户端、反向代理 | 保留 HTTP 接口，用应用网关调用 TernSeal。Tern/1 使用 `tern/1-d01`，与 [HTTP/3 的协议协商](https://www.rfc-editor.org/rfc/rfc9114.html#section-3.2)和报文格式不兼容。 |
 | 仅用 WebSocket 做请求应答 | 若能同时改造两端，可改用 TernSeal 的长连接与多流并发。 |
-| 聊天、告警、实时状态订阅 | 需要服务端主动发送时保留 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455.html#section-1.2)。`CHECK` 只查询原操作回执，最新资源状态须另发 `READ`。 |
+| 聊天、告警、实时状态订阅 | 可改造两端时可试用 [实时模式](docs/LIVE.md)。浏览器仍需 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455.html#section-1.2) 等接口及网关。`CHECK` 只查询原操作回执，最新资源状态须另发 `READ`。 |
 
 ### 存储与部署
 
 - 单文件 bbolt 服务，单写入域。不能把多份独立数据库当成共享回执库。数据库和本地日志含明文业务数据，使用操作系统访问控制与加密磁盘保护。备份和恢复须保持资源与回执一致。
 - 使用持久时间水位拒绝已观察到的时间倒退。提交期限在交给 bbolt 前最后采样，不能限定之后的磁盘同步延迟，也无法检测整个数据库被替换成旧备份。历史完整性未知时应停止写入并对账。
 - 单机演示证书有效期 30 天，局域网配对证书有效期 365 天，CA 私钥不落盘，密钥不随交付包分发。本地恢复严格绑定 UDP 地址、服务名、客户端证书和服务端信任根。迁移或换证后需独立核查身份，程序会拒绝自动跨身份重放。
-- 传输限制为 64 条已接纳连接、每连接 32 条双向流、全局 128 个活跃处理器。每条消息有上限，未实现集群配额、线上身份生命周期、外部任务调度或公网部署。Python 测试端限单身份互通验证，不提供生产 SDK。
+- Tern/1 服务的传输限制为 64 条已接纳连接、每连接 32 条双向流、全局 128 个活跃处理器。实时服务每连接最多 12 条双向流。每条消息有上限，未实现集群配额、线上身份生命周期、外部任务调度或公网部署。Python 测试端限单身份互通验证，不提供生产 SDK。
 
 ## 许可证
 

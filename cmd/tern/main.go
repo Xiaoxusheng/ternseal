@@ -39,6 +39,13 @@ const usage = `ternseal [options] command [args]
   clients                list LAN clients configured for the next server start
   serve                  listen on the specified local UDP address
   serve-files            serve a dedicated file namespace on this address
+  serve-live             serve messages and live byte streams on this address
+  publish TOPIC TEXT     publish one message and print its cursor
+  subscribe TOPIC [CURSOR]
+                         follow retained and new messages after a cursor
+  chat TOPIC             follow new messages and publish lines from stdin
+  stream CHANNEL         send live bytes from stdin
+  watch CHANNEL          write live bytes to stdout
   upload FILE            send a file to serve-files, resuming by content
   download ID DEST       resume and verify a file without overwriting DEST
   read PATH              read a resource
@@ -102,6 +109,8 @@ func run(ctx context.Context, o options, args []string) error {
 		return err
 	}
 	switch cmd {
+	case "serve-live", "publish", "subscribe", "chat", "stream", "watch":
+		return runLive(ctx, o, cmd, args)
 	case "pair-client", "unpair-client", "clients":
 		return manageClients(o, cmd, args)
 	}
@@ -342,12 +351,15 @@ func openJournal(dir string) (*tern.Journal, error) {
 	return tern.OpenJournal(filepath.Join(dir, "client.db"))
 }
 
-func dial(ctx context.Context, o options) (*tern.Client, error) {
-	load := localpki.Client
+func clientTLS(o options) (*tls.Config, error) {
 	if o.role == "client" {
-		load = lanpki.Client
+		return lanpki.Client(o.dir)
 	}
-	cfg, err := load(o.dir)
+	return localpki.Client(o.dir)
+}
+
+func dial(ctx context.Context, o options) (*tern.Client, error) {
+	cfg, err := clientTLS(o)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +389,7 @@ func openStore(dir, role string, groupCommit bool, clients lanpki.Clients) (*sto
 }
 
 func initialize(dir string) error {
-	for _, name := range []string{"server.db", "client.db", "lan-role"} {
+	for _, name := range []string{"server.db", "client.db", "live.db", "lan-role"} {
 		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("cannot initialize over %s", name)
 		}
@@ -392,17 +404,17 @@ func initialize(dir string) error {
 	return db.Close()
 }
 
-func listen(o options) (*tern.Server, *store.Store, error) {
-	var cfg *tls.Config
-	var clients lanpki.Clients
-	var err error
-	host, tenant := localpki.Host, "demo"
+func serverTLS(o options) (*tls.Config, string, lanpki.Clients, error) {
 	if o.role == "server" {
-		host, tenant = lanpki.Host, "paired"
-		cfg, clients, err = lanpki.ServerWithClients(o.dir)
-	} else {
-		cfg, err = localpki.Server(o.dir)
+		cfg, clients, err := lanpki.ServerWithClients(o.dir)
+		return cfg, lanpki.Host, clients, err
 	}
+	cfg, err := localpki.Server(o.dir)
+	return cfg, localpki.Host, nil, err
+}
+
+func listen(o options) (*tern.Server, *store.Store, error) {
+	cfg, host, clients, err := serverTLS(o)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -414,6 +426,10 @@ func listen(o options) (*tern.Server, *store.Store, error) {
 		return nil, nil, err
 	}
 	// 文件服务复用原证书和存储，但与普通服务隔离资源及回执。
+	tenant := "demo"
+	if o.role == "server" {
+		tenant = "paired"
+	}
 	if o.files {
 		tenant = "files-" + tenant
 	}
