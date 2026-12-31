@@ -23,7 +23,7 @@ func Dial(ctx context.Context, addr string, cfg *tls.Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := quic.DialAddr(ctx, addr, tc, liveConfig(false))
+	c, err := link.Dial(ctx, addr, tc, liveConfig(false))
 	if err != nil {
 		return nil, err
 	}

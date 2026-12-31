@@ -31,6 +31,8 @@ type Options struct {
 	// 默认逐条提交。启用时每组至多 16 个请求，排队达到 128 项时返回 BUSY。
 	// 事务失败会回滚整组，调用方须按原操作号恢复。
 	GroupCommit bool
+	// MaxDBBytes 是数据库页分配高水位。达到后仍能查回执，0 为不限制。
+	MaxDBBytes int64
 }
 
 type Store struct {

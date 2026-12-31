@@ -66,7 +66,7 @@ func PairClient(dir, mode, peerPath, expectedFingerprint string) error {
 	if mode != ReadOnly && mode != ReadWrite {
 		return errors.New("lanpki: expected read-only or read-write")
 	}
-	pair, clients, err := loadClients(dir)
+	_, clients, err := loadClients(dir)
 	if err != nil {
 		return err
 	}
@@ -77,8 +77,15 @@ func PairClient(dir, mode, peerPath, expectedFingerprint string) error {
 	if err != nil {
 		return err
 	}
+	if revoked(dir, fingerprint(cert.Raw)) {
+		return errors.New("lanpki: revoked identity")
+	}
 	if clients.hasKey(cert) {
 		return errors.New("lanpki: client key already paired")
+	}
+	serverFP, primaryFP, err := anchors(dir)
+	if err != nil {
+		return err
 	}
 	path := filepath.Join(dir, clientDir)
 	if err := os.MkdirAll(path, 0700); err != nil {
@@ -88,8 +95,8 @@ func PairClient(dir, mode, peerPath, expectedFingerprint string) error {
 		Type: clientPEM, Bytes: cert.Raw,
 		Headers: map[string]string{
 			"Access":  mode,
-			"Server":  fingerprint(pair.Certificate[0]),
-			"Primary": clients[0].Fingerprint,
+			"Server":  serverFP,
+			"Primary": primaryFP,
 		},
 	})
 }
@@ -126,12 +133,25 @@ func checkClientDir(path string) error {
 	return nil
 }
 
+func anchors(dir string) (string, string, error) {
+	s, e := Fingerprint(filepath.Join(dir, "server.crt"))
+	if e != nil {
+		return "", "", e
+	}
+	p, e := Fingerprint(filepath.Join(dir, "paired-client.crt"))
+	return s, p, e
+}
+
 func loadClients(dir string) (tls.Certificate, Clients, error) {
 	pair, err := server.keyPair(dir)
 	if err != nil {
 		return tls.Certificate{}, nil, err
 	}
-	primary, err := client.certificate(filepath.Join(dir, "paired-client.crt"))
+	current, err := peerPath(dir, "client")
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	primary, err := client.certificate(current)
 	if err != nil {
 		return tls.Certificate{}, nil, err
 	}
@@ -155,12 +175,15 @@ func loadClients(dir string) (tls.Certificate, Clients, error) {
 	if len(entries) >= maxClients {
 		return tls.Certificate{}, nil, fmt.Errorf("lanpki: limit of %d clients exceeded", maxClients)
 	}
-	serverFP := fingerprint(pair.Certificate[0])
+	serverFP, primaryFP, err := anchors(dir)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			return tls.Certificate{}, nil, fmt.Errorf("lanpki: unexpected client entry %s", entry.Name())
 		}
-		g, err := loadGrant(filepath.Join(path, entry.Name()), serverFP, clients[0].Fingerprint)
+		g, err := loadGrant(filepath.Join(path, entry.Name()), serverFP, primaryFP)
 		if err != nil {
 			return tls.Certificate{}, nil, fmt.Errorf("lanpki: client %s: %w", entry.Name(), err)
 		}
@@ -202,9 +225,13 @@ func ServerWithClients(dir string) (*tls.Config, Clients, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	certs := make([]*x509.Certificate, len(clients))
+	certs := make([]*x509.Certificate, 0, len(clients))
 	for i, g := range clients {
-		certs[i] = g.cert
+		if revoked(dir, g.Fingerprint) {
+			clients[i].Mode = ""
+			continue
+		}
+		certs = append(certs, g.cert)
 	}
 	return pinnedConfig(pair, client, certs), clients, nil
 }

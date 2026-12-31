@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Xiaoxusheng/ternseal/internal/link"
 	"github.com/Xiaoxusheng/ternseal/wire"
 	"github.com/quic-go/quic-go"
 )
@@ -31,7 +32,7 @@ func Dial(ctx context.Context, addr string, cfg *tls.Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := quic.DialAddr(ctx, addr, tc, quicConfig(false))
+	conn, err := link.Dial(ctx, addr, tc, quicConfig(false))
 	if err != nil {
 		return nil, fmt.Errorf("tern dial: %w", err)
 	}

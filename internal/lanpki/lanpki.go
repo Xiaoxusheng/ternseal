@@ -228,7 +228,7 @@ func Server(dir string) (*tls.Config, error) { return config(dir, server, client
 // Client 连接目标可使用局域网 IP，TLS 服务名固定为 Host。
 func Client(dir string) (*tls.Config, error) { return config(dir, client, server) }
 
-func (local identity) keyPair(dir string) (tls.Certificate, error) {
+func (local identity) readPair(dir string) (tls.Certificate, error) {
 	own, err := local.certificate(filepath.Join(dir, local.role+".crt"))
 	if err != nil {
 		return tls.Certificate{}, err
@@ -249,9 +249,16 @@ func config(dir string, local, peer identity) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cert, err := peer.certificate(filepath.Join(dir, "paired-"+peer.role+".crt"))
+	p, err := peerPath(dir, peer.role)
 	if err != nil {
 		return nil, err
+	}
+	cert, err := peer.certificate(p)
+	if err != nil {
+		return nil, err
+	}
+	if peer == client && revoked(dir, fingerprint(cert.Raw)) {
+		return nil, errors.New("lanpki: revoked identity")
 	}
 	return pinnedConfig(pair, peer, []*x509.Certificate{cert}), nil
 }

@@ -31,6 +31,7 @@ type Authorize func(*x509.Certificate, string, Action) bool
 
 // Server 为单个配对组服务。订阅回放使用 History，直播数据只驻留内存。
 type Server struct {
+	guard     *link.Guard
 	listener  *quic.Listener
 	transport *quic.Transport
 	history   *History
@@ -44,6 +45,8 @@ func liveConfig(server bool) *quic.Config {
 	c := link.QUICConfig(server)
 	if server {
 		c.MaxIncomingStreams = 12
+	} else {
+		c.KeepAlivePeriod = 15 * time.Second
 	}
 	return c
 }
@@ -51,24 +54,37 @@ func liveConfig(server bool) *quic.Config {
 // Listen 绑定指定 UDP 地址，只接受实时模式的完整双向 TLS 握手。
 // 调用方持有 history，须在 Serve 退出后再关闭它。
 func Listen(addr, name string, cfg *tls.Config, history *History, allow Authorize) (*Server, error) {
+	return listen(addr, name, cfg, history, allow, nil)
+}
+
+// PublicOptions 在握手时加载当前证书并定期复核连接。
+type PublicOptions = link.PublicOptions
+
+// ListenPublic 在实时服务上启用公网来源验证与流量限制。
+func ListenPublic(addr, name string, cfg *tls.Config, history *History, allow Authorize, opts PublicOptions) (*Server, error) {
+	return listen(addr, name, cfg, history, allow, &opts)
+}
+
+func listen(addr, name string, cfg *tls.Config, history *History, allow Authorize, opts *PublicOptions) (*Server, error) {
 	if history == nil || allow == nil {
 		return nil, ErrInvalid
-	}
-	tc, err := link.Credentials(cfg, name, ALPN, true)
-	if err != nil {
-		return nil, err
 	}
 	sock, err := net.ListenPacket("udp", addr)
 	if err != nil {
 		return nil, err
 	}
 	tr := &quic.Transport{Conn: sock}
+	tc, guard, err := link.Prepare(tr, cfg, name, ALPN, opts)
+	if err != nil {
+		sock.Close()
+		return nil, err
+	}
 	ln, err := tr.Listen(tc, liveConfig(true))
 	if err != nil {
 		sock.Close()
 		return nil, err
 	}
-	return &Server{listener: ln, transport: tr, history: history, allow: allow, sessions: make(chan struct{}, 64), workers: make(chan struct{}, 128)}, nil
+	return &Server{guard: guard, listener: ln, transport: tr, history: history, allow: allow, sessions: make(chan struct{}, 64), workers: make(chan struct{}, 128)}, nil
 }
 
 func (s *Server) Addr() net.Addr { return s.listener.Addr() }
@@ -102,16 +118,33 @@ func (s *Server) Serve(ctx context.Context) (err error) {
 
 func (s *Server) session(ctx context.Context, c *quic.Conn) {
 	var wg sync.WaitGroup
-	defer func() { c.CloseWithError(0, ""); wg.Wait() }()
+	var release func()
+	defer func() {
+		c.CloseWithError(0, "")
+		wg.Wait()
+		if release != nil {
+			release()
+		}
+	}()
 	state := c.ConnectionState()
 	if state.Used0RTT || len(state.TLS.PeerCertificates) == 0 {
 		return
 	}
 	cert := state.TLS.PeerCertificates[0]
+	release = s.guard.Track(c, cert)
+	if release == nil {
+		return
+	}
 	for {
 		st, err := c.AcceptStream(ctx)
 		if err != nil {
 			return
+		}
+		if !s.guard.Allow(cert, -1) {
+			st.CancelRead(0x21)
+			st.CancelWrite(0x21)
+			st.ReleaseStreamCredit()
+			continue
 		}
 		select {
 		case s.workers <- struct{}{}:
@@ -167,8 +200,12 @@ func (s *Server) route(st *quic.Stream, cert *x509.Certificate) error {
 	if !allowed() {
 		return ErrDenied
 	}
+	charge := func(n int) bool { return s.guard.Allow(cert, n) }
 	switch k {
 	case publish:
+		if !charge(len(arg)) {
+			return ErrCapacity
+		}
 		if err := expectFIN(st); err != nil {
 			return err
 		}
@@ -195,19 +232,19 @@ func (s *Server) route(st *quic.Stream, cert *x509.Certificate) error {
 		if err = send(st, ready, pos.encode()); err != nil {
 			return err
 		}
-		return s.events(st, topic, pos, allowed)
+		return s.events(st, topic, pos, allowed, charge)
 	case stream:
-		return s.ingest(st, topic, allowed)
+		return s.ingest(st, topic, allowed, charge)
 	case watch:
 		if err := expectFIN(st); err != nil {
 			return err
 		}
-		return s.relay(st, topic, allowed)
+		return s.relay(st, topic, allowed, charge)
 	}
 	return ErrInvalid
 }
 
-func (s *Server) events(st *quic.Stream, topic string, pos Cursor, allowed func() bool) error {
+func (s *Server) events(st *quic.Stream, topic string, pos Cursor, allowed func() bool, charge func(int) bool) error {
 	// 一个未确认事件是每条订阅的上限，确认位置由消费者自行保存。
 	tick := time.NewTicker(heartbeat)
 	defer tick.Stop()
@@ -240,6 +277,9 @@ func (s *Server) events(st *quic.Stream, topic string, pos Cursor, allowed func(
 		if !allowed() {
 			return ErrDenied
 		}
+		if !charge(len(ev.Data)) {
+			return ErrCapacity
+		}
 		if err = send(st, event, append(ev.Cursor.encode(), ev.Data...)); err != nil {
 			return err
 		}
@@ -255,7 +295,7 @@ func (s *Server) events(st *quic.Stream, topic string, pos Cursor, allowed func(
 	}
 }
 
-func (s *Server) ingest(st *quic.Stream, topic string, allowed func() bool) error {
+func (s *Server) ingest(st *quic.Stream, topic string, allowed func() bool, charge func(int) bool) error {
 	src, err := s.media.begin(topic)
 	if err != nil {
 		return err
@@ -274,6 +314,9 @@ func (s *Server) ingest(st *quic.Stream, topic string, allowed func() bool) erro
 		}
 		switch k {
 		case data:
+			if !charge(len(b)) {
+				return ErrCapacity
+			}
 			if err = src.push(b); err != nil {
 				return err
 			}
@@ -289,7 +332,7 @@ func (s *Server) ingest(st *quic.Stream, topic string, allowed func() bool) erro
 	}
 }
 
-func (s *Server) relay(st *quic.Stream, topic string, allowed func() bool) error {
+func (s *Server) relay(st *quic.Stream, topic string, allowed func() bool, charge func(int) bool) error {
 	v, err := s.media.watch(topic)
 	if err != nil {
 		return err
@@ -307,6 +350,9 @@ func (s *Server) relay(st *quic.Stream, topic string, allowed func() bool) error
 		}
 		switch err {
 		case nil:
+			if !charge(len(b)) {
+				return ErrCapacity
+			}
 			if err = send(st, data, b); err != nil {
 				return err
 			}

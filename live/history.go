@@ -30,17 +30,23 @@ var (
 // History 是单个共享组的持久消息窗口。通过 OpenHistory 创建，可供多个连接并发使用。
 // 零值视为已关闭。调用方负责分组和鉴权，视频不写入这个库。
 type History struct {
-	mu      sync.RWMutex
-	db      *bolt.DB
-	seed    [32]byte
-	keep    uint64
-	changed chan struct{}
+	mu       sync.RWMutex
+	db       *bolt.DB
+	seed     [32]byte
+	keep     uint64
+	maxBytes int64
+	changed  chan struct{}
 }
 
 // OpenHistory 打开独占的 bbolt 文件，已有文件必须与 service 匹配。
 // 每主题保留最近 1 到 1024 条，0 代表 256。减小窗口会立即裁剪，增大不能找回旧条目。
 func OpenHistory(path, service string, retention int) (*History, error) {
-	if path == "" || service == "" || retention < 0 || retention > maxRetention {
+	return OpenHistoryWithLimit(path, service, retention, 0)
+}
+
+// OpenHistoryWithLimit 达到数据库页分配高水位后拒绝新发布，不影响读取。
+func OpenHistoryWithLimit(path, service string, retention int, maxBytes int64) (*History, error) {
+	if maxBytes < 0 || path == "" || service == "" || retention < 0 || retention > maxRetention {
 		return nil, ErrInvalid
 	}
 	if retention == 0 {
@@ -59,7 +65,7 @@ func OpenHistory(path, service string, retention int) (*History, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &History{db: db, keep: uint64(retention), changed: make(chan struct{})}
+	h := &History{maxBytes: maxBytes, db: db, keep: uint64(retention), changed: make(chan struct{})}
 	err = db.Update(func(tx *bolt.Tx) error {
 		if k, _ := tx.Cursor().First(); create && k == nil {
 			meta, err := tx.CreateBucket(historyMeta)
@@ -186,6 +192,9 @@ func (h *History) Publish(topic string, data []byte) (Cursor, error) {
 	}
 	var seq uint64
 	err := h.db.Update(func(tx *bolt.Tx) error {
+		if h.maxBytes > 0 && tx.Size() >= h.maxBytes {
+			return ErrCapacity
+		}
 		topics := tx.Bucket(historyTopics)
 		b := topics.Bucket([]byte(topic))
 		if b == nil {

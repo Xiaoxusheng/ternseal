@@ -42,6 +42,7 @@ type Handler func(ctx context.Context, peer *x509.Certificate, req wire.Message)
 
 // Server 拥有监听器，Serve 必须只运行一次。
 type Server struct {
+	guard       *link.Guard
 	listener    *quic.Listener
 	transport   *quic.Transport
 	handler     Handler
@@ -51,12 +52,20 @@ type Server struct {
 
 // Listen 在指定 UDP 地址建立监听器，严格匹配单一 DNS 服务名。
 func Listen(addr, name string, cfg *tls.Config, h Handler) (*Server, error) {
+	return listen(addr, name, cfg, h, nil)
+}
+
+// PublicOptions 控制公网服务的证书热加载和存量连接撤权。
+type PublicOptions = link.PublicOptions
+
+// ListenPublic 启用来源验证、连接和应用层配额。调用方仍需完成逐请求授权。
+func ListenPublic(addr, name string, cfg *tls.Config, h Handler, opts PublicOptions) (*Server, error) {
+	return listen(addr, name, cfg, h, &opts)
+}
+
+func listen(addr, name string, cfg *tls.Config, h Handler, opts *PublicOptions) (*Server, error) {
 	if h == nil {
 		return nil, errors.New("tern: missing handler")
-	}
-	tlsConfig, err := credentials(cfg, name, true)
-	if err != nil {
-		return nil, err
 	}
 	// 显式持有底层 UDP socket，确保 Serve 返回时原地址已释放。
 	socket, err := net.ListenPacket("udp", addr)
@@ -64,12 +73,17 @@ func Listen(addr, name string, cfg *tls.Config, h Handler) (*Server, error) {
 		return nil, fmt.Errorf("tern bind: %w", err)
 	}
 	tr := &quic.Transport{Conn: socket}
+	tlsConfig, guard, err := link.Prepare(tr, cfg, name, ALPN, opts)
+	if err != nil {
+		socket.Close()
+		return nil, err
+	}
 	l, err := tr.Listen(tlsConfig, quicConfig(true))
 	if err != nil {
 		socket.Close()
 		return nil, fmt.Errorf("tern listen: %w", err)
 	}
-	return &Server{listener: l, transport: tr, handler: h, connections: make(chan struct{}, 64), streams: make(chan struct{}, 128)}, nil
+	return &Server{guard: guard, listener: l, transport: tr, handler: h, connections: make(chan struct{}, 64), streams: make(chan struct{}, 128)}, nil
 }
 
 func (s *Server) Addr() net.Addr { return s.listener.Addr() }
@@ -104,15 +118,32 @@ func (s *Server) Serve(ctx context.Context) (err error) {
 func (s *Server) connection(ctx context.Context, conn *quic.Conn) {
 	state := conn.ConnectionState()
 	var wg sync.WaitGroup
-	defer func() { conn.CloseWithError(0, ""); wg.Wait() }()
+	var release func()
+	defer func() {
+		conn.CloseWithError(0, "")
+		wg.Wait()
+		if release != nil {
+			release()
+		}
+	}()
 	if state.Used0RTT || len(state.TLS.PeerCertificates) == 0 {
 		return
 	}
 	peer := state.TLS.PeerCertificates[0]
+	release = s.guard.Track(conn, peer)
+	if release == nil {
+		return
+	}
 	for {
 		stream, err := conn.AcceptStream(ctx)
 		if err != nil {
 			return
+		}
+		if !s.guard.Allow(peer, -1) {
+			stream.CancelRead(0x21)
+			stream.CancelWrite(0x21)
+			stream.ReleaseStreamCredit()
+			continue
 		}
 		select {
 		case s.streams <- struct{}{}:
@@ -171,7 +202,26 @@ func (s *Server) serveStream(ctx context.Context, st *quic.Stream, cert *x509.Ce
 		respond(st, wire.Message{Code: code})
 		return
 	}
+	if s.guard != nil {
+		cost := len(req.Body)
+		for _, v := range req.Fields {
+			cost += len(v)
+		}
+		if !s.guard.Allow(cert, cost) {
+			respond(st, wire.Message{Code: wire.Busy})
+			return
+		}
+	}
 	res := s.handler(ctx, cert, req)
+	if s.guard != nil && res.Code == wire.Value {
+		cost := len(res.Body)
+		for _, v := range res.Fields {
+			cost += len(v)
+		}
+		if !s.guard.Allow(cert, cost) {
+			res = wire.Message{Code: wire.Busy}
+		}
+	}
 	if err := wire.ValidateResponse(req, res); err != nil {
 		st.CancelWrite(internalError)
 		return

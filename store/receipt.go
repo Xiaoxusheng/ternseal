@@ -123,6 +123,9 @@ func (s *Store) decide(tx *bolt.Tx, id Identity, req wire.Message, raw []byte, e
 	if req.Code == wire.Check {
 		return status(wire.Unseen), nil
 	}
+	if s.opts.MaxDBBytes > 0 && tx.Size() >= s.opts.MaxDBBytes {
+		return status(wire.Busy), nil
+	}
 	resp := status(wire.Sealed)
 	if req.Code != wire.Seal {
 		if now >= t && now-t >= firstWriteMS {
