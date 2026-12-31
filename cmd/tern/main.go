@@ -71,6 +71,8 @@ const usage = `ternseal [options] command [args]
 Options must precede the command.`
 
 type options struct {
+	downloadWindow                        int
+	reuseFile                             string
 	bindIP                                string
 	allowCIDR                             string
 	dir, addr, match, format, input, role string
@@ -92,6 +94,8 @@ func main() {
 	flag.BoolVar(&o.public, "public", false, "opt in to Internet endpoints with a paired identity")
 	flag.BoolVar(&o.reconnect, "reconnect", false, "reconnect subscribe, chat or watch after transport loss")
 	flag.StringVar(&o.checkpoint, "checkpoint", "", "local name for durable -reconnect subscribe progress")
+	flag.IntVar(&o.downloadWindow, "download-window", 0, "download: read up to 1..4 chunks at once (0 uses serial default)")
+	flag.StringVar(&o.reuseFile, "reuse-file", "", "download: reuse verified matching blocks from this local file")
 	flag.Int64Var(&o.maxDB, "max-db-mib", 0, "public server database high-water mark in MiB (default 1024)")
 	flag.Usage = func() { fmt.Fprintln(os.Stderr, usage); flag.PrintDefaults() }
 	flag.Parse()
@@ -109,6 +113,12 @@ func run(ctx context.Context, o options, args []string) error {
 		args = []string{"demo"}
 	}
 	cmd, args := args[0], args[1:]
+	if (o.downloadWindow != 0 || o.reuseFile != "") && cmd != "download" {
+		return errors.New("-download-window and -reuse-file only support download")
+	}
+	if o.downloadWindow < 0 || o.downloadWindow > 4 {
+		return errors.New("-download-window must be 0..4")
+	}
 	if o.groupCommit && cmd != "serve" && cmd != "serve-files" {
 		return errors.New("-group-commit only supports serve or serve-files")
 	}

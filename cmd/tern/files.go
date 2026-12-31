@@ -26,7 +26,8 @@ func transferFile(ctx context.Context, o options, cmd string, args []string) err
 	if cmd == "upload" {
 		result, err = filetransfer.Upload(ctx, c, args[0], progress)
 	} else {
-		result, err = filetransfer.Download(ctx, c, args[0], args[1], filepath.Join(o.dir, "downloads"), progress)
+		opts := filetransfer.DownloadOptions{Window: o.downloadWindow, ReuseFile: o.reuseFile}
+		result, err = opts.Download(ctx, c, args[0], args[1], filepath.Join(o.dir, "downloads"), progress)
 	}
 	if err != nil {
 		return err

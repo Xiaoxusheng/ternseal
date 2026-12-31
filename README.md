@@ -84,7 +84,7 @@ Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。
 ./ternseal -addr 192.168.1.20:7443 download MANIFEST_ID received.mp4
 ```
 
-将 `MANIFEST_ID` 换成上传结果的 `id`。文件模式每块最多 1 MiB，单文件上限 4 GiB。中断后重跑相同命令即可续传。下载校验完整内容且拒绝覆盖已有文件。只用于可信组内的文件传输，尚不支持自动回收分块。详见[本机试用和传输限制](docs/FILES.md)。
+将 `MANIFEST_ID` 换成上传结果的 `id`。文件模式每块最多 1 MiB，单文件上限 4 GiB。中断后重跑相同命令即可续传。更新已有文件时可在 `download` 前加 `-reuse-file old.mp4`，只下载内容不同的分块。支持用 `-download-window 3` 在同一连接上预读。下载校验完整内容且拒绝覆盖已有文件。只用于可信组内的文件传输，尚不支持自动回收分块。详见[本机试用和传输限制](docs/FILES.md)。
 
 ## 从源码构建
 

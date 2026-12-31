@@ -49,6 +49,15 @@ func TestLANFileSharing(t *testing.T) {
 		if err != nil || !bytes.Equal(got, data) {
 			t.Fatal("download mismatch", err)
 		}
+		reader.downloadWindow = 3
+		reader.reuseFile = dest
+		updated := filepath.Join(t.TempDir(), "copy.bin")
+		lanCommand(t, reader, "download", result.ID, updated)
+		if got, err := os.ReadFile(updated); err != nil || !bytes.Equal(got, data) {
+			t.Fatal("reused file mismatch", err)
+		}
+		reader.downloadWindow = 0
+		reader.reuseFile = ""
 		// 全新内容必然要求 PUT，避免命中可通过 READ 验证的已有内容。
 		fresh := filepath.Join(t.TempDir(), "fresh.bin")
 		if err := os.WriteFile(fresh, []byte("new content"), 0600); err != nil {
@@ -76,5 +85,21 @@ func TestLANFileSharing(t *testing.T) {
 	p := connectLAN(t, primary, startLAN(t, server))
 	if res, err := p.Read(ctx, manifest); err != nil || res.Code != wire.Missing {
 		t.Fatal("file manifest visible to ordinary service", res.Code, err)
+	}
+}
+
+func TestDownloadOptions(t *testing.T) {
+	for _, tc := range []struct {
+		o   options
+		cmd string
+	}{
+		{options{downloadWindow: -1}, "download"},
+		{options{downloadWindow: 5}, "download"},
+		{options{downloadWindow: 2}, "upload"},
+		{options{reuseFile: "old.bin"}, "read"},
+	} {
+		if err := run(t.Context(), tc.o, []string{tc.cmd}); err == nil || !strings.Contains(err.Error(), "-download-window") {
+			t.Fatal("unexpected option validation", tc, err)
+		}
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 
 	"github.com/Xiaoxusheng/ternseal"
 	"github.com/Xiaoxusheng/ternseal/wire"
@@ -112,6 +114,7 @@ func Upload(ctx context.Context, c Peer, path string, progress Progress) (Result
 	}
 	n := int((fi.Size() + ChunkSize - 1) / ChunkSize)
 	m := manifest{Version: 1, Bytes: fi.Size(), Chunks: make([]string, 0, n)}
+	confirmed := make(map[string]bool, n)
 	whole := sha256.New()
 	buf := make([]byte, ChunkSize)
 	for i := 0; i < n; i++ {
@@ -124,9 +127,14 @@ func Upload(ctx context.Context, c Peer, path string, progress Progress) (Result
 		}
 		whole.Write(b)
 		h := digest(b)
-		used, err := ensure(ctx, c, chunk, h, b)
-		if err != nil {
-			return result, fmt.Errorf("upload chunk %d: %w", i+1, err)
+		// 内容寻址的分块只允许创建，本次已确认的相同块无需再次发起探测。
+		used := confirmed[h]
+		if !used {
+			used, err = ensure(ctx, c, chunk, h, b)
+			if err != nil {
+				return result, fmt.Errorf("upload chunk %d: %w", i+1, err)
+			}
+			confirmed[h] = true
 		}
 		if used {
 			result.Reused++
@@ -171,7 +179,23 @@ func object(ctx context.Context, c Peer, kind, id string) ([]byte, error) {
 
 // Download 在调用方指定的私有缓存目录保留已校验的块。中断后重跑同一 ID 和目标路径即可恢复。
 // 目标父目录也必须可信且支持硬链接。校验整文件后原子发布，不覆盖已有路径。
-func Download(ctx context.Context, c Peer, id, dst, cache string, progress Progress) (result Result, err error) {
+func Download(ctx context.Context, c Peer, id, dst, cache string, progress Progress) (Result, error) {
+	return DownloadOptions{}.Download(ctx, c, id, dst, cache, progress)
+}
+
+// DownloadOptions 的零值与 Download 相同。
+type DownloadOptions struct {
+	// Window 是单文件最多同时预读的分块数，0 和 1 表示串行。大于 1 要求 Peer 支持并发读取。
+	Window int
+	// ReuseFile 是用户指定的本地旧文件。只读相同偏移的内容，不修改或上传此文件。
+	ReuseFile string
+}
+
+// Download 在同一连接内按指定窗口预读，仍按清单顺序写入缓存和通知进度。
+func (o DownloadOptions) Download(ctx context.Context, c Peer, id, dst, cache string, progress Progress) (result Result, err error) {
+	if o.Window < 0 || o.Window > 4 {
+		return result, errors.New("filetransfer: download window must be 0..4")
+	}
 	if !validID(id) || cache == "" || dst == "" {
 		return result, errors.New("filetransfer: invalid id, destination or cache")
 	}
@@ -191,6 +215,10 @@ func Download(ctx context.Context, c Peer, id, dst, cache string, progress Progr
 	if err != nil {
 		return result, err
 	}
+	// 多个位置可以共用同一分块，非整块的尾部不能和前面的整块共用摘要。
+	if n := len(m.Chunks); m.Bytes%ChunkSize != 0 && slices.Contains(m.Chunks[:n-1], m.Chunks[n-1]) {
+		return result, errors.New("filetransfer: inconsistent chunk length")
+	}
 	absolute, e := filepath.Abs(dst)
 	if e != nil {
 		return result, e
@@ -200,25 +228,25 @@ func Download(ctx context.Context, c Peer, id, dst, cache string, progress Progr
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return result, err
 	}
-	if fi, e := os.Lstat(dir); e != nil || !fi.IsDir() {
+	fi, e := os.Lstat(dir)
+	if e != nil || !fi.IsDir() {
 		return result, errors.New("filetransfer: expected a private cache directory")
 	}
-	for i, h := range m.Chunks {
-		if e := ctx.Err(); e != nil {
-			return result, e
+	var reuse *os.File
+	if o.ReuseFile != "" {
+		reuse, err = openReuseFile(o.ReuseFile, fi)
+		if err != nil {
+			return result, err
 		}
-		used, e := receive(ctx, c, dir, h, m.size(i))
-		if e != nil {
-			return result, fmt.Errorf("download chunk %d: %w", i+1, e)
-		}
-		if used {
-			result.Reused++
-		}
-		if progress != nil {
-			progress(i+1, len(m.Chunks))
-		}
+		defer reuse.Close()
 	}
-	if err = publish(ctx, m, dst, dir); err != nil {
+	// 缓存检查和最终组装均为串行，复用一个缓冲区，多读一个字节检测长度变化。
+	scratch := make([]byte, min(m.Bytes, ChunkSize)+1)
+	result.Reused, err = m.fetch(ctx, c, dir, scratch, reuse, max(1, o.Window), progress)
+	if err != nil {
+		return result, err
+	}
+	if err = publish(ctx, m, dst, dir, scratch); err != nil {
 		return result, err
 	}
 	// 成品已发布。只清理本清单指定的缓存，失败时可由用户清理。
@@ -234,7 +262,7 @@ func (m manifest) size(i int) int64 {
 }
 
 // 网络传输期间只写私有缓存。全部收到后才在目标目录组装，复验每块和全文件。
-func publish(ctx context.Context, m manifest, dst, dir string) (err error) {
+func publish(ctx context.Context, m manifest, dst, dir string, scratch []byte) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
@@ -249,7 +277,7 @@ func publish(ctx context.Context, m manifest, dst, dir string) (err error) {
 			if e := ctx.Err(); e != nil {
 				return e
 			}
-			b, e := cached(filepath.Join(dir, h), h, m.size(i))
+			b, e := cached(filepath.Join(dir, h), h, m.size(i), scratch)
 			if e != nil {
 				return e
 			}
@@ -275,7 +303,7 @@ func publish(ctx context.Context, m manifest, dst, dir string) (err error) {
 	return os.Link(tmp.Name(), dst)
 }
 
-func cached(path, h string, size int64) ([]byte, error) {
+func cached(path, h string, size int64, scratch []byte) ([]byte, error) {
 	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -294,37 +322,152 @@ func cached(path, h string, size int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, size+1))
-	if err != nil {
+	n, err := io.ReadFull(f, scratch[:size+1])
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 		return nil, err
 	}
-	if int64(len(b)) != size || digest(b) != h {
+	b := scratch[:n]
+	if int64(n) != size || digest(b) != h {
 		return nil, nil
 	}
 	return b, nil
 }
 
-// 损坏的块重新读取，以同目录临时文件替换。重启后仍需校验大小和摘要。
-func receive(ctx context.Context, c Peer, dir, h string, size int64) (bool, error) {
-	path := filepath.Join(dir, h)
-	if b, err := cached(path, h, size); err != nil || b != nil {
-		return b != nil, err
-	}
-	b, err := object(ctx, c, chunk, h)
+func openReuseFile(path string, cacheDir os.FileInfo) (*os.File, error) {
+	// 成功后会清理本次缓存，不能将里面的文件同时作为用户的旧文件。
+	parent, err := os.Stat(filepath.Dir(path))
 	if err != nil {
+		return nil, err
+	}
+	if os.SameFile(parent, cacheDir) {
+		return nil, errors.New("filetransfer: reuse file inside active download cache")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("filetransfer: expected a regular reuse file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if opened, e := f.Stat(); e != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		f.Close()
+		return nil, errors.New("filetransfer: reuse file changed before opening")
+	}
+	return f, nil
+}
+
+// 按相同偏移尝试本地复用，文件较短或摘要不匹配时回退到远端。
+func reuseBlock(f *os.File, i int, h string, b []byte) (bool, error) {
+	if f == nil {
+		return false, nil
+	}
+	n, err := f.ReadAt(b, int64(i)*ChunkSize)
+	if err != nil && err != io.EOF {
 		return false, err
 	}
-	if int64(len(b)) != size {
-		return false, errors.New("filetransfer: chunk length mismatch")
+	return n == len(b) && digest(b) == h, nil
+}
+
+// 只预读窗口内缺失的唯一块。读操作可乱序完成，落缓存和进度始终按清单顺序。
+// 每个结果独占一个带缓冲的通道，提前返回时取消并等待所有读取退出。
+func (m manifest) fetch(ctx context.Context, c Peer, dir string, scratch []byte, reuse *os.File, window int, progress Progress) (int, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+
+	type block struct {
+		local bool
+		data  []byte
+		err   error
 	}
+	pending := make(map[string]chan block, window)
+	reused, next := 0, 0
+	for i, h := range m.Chunks {
+		if err := ctx.Err(); err != nil {
+			return reused, err
+		}
+		for next < len(m.Chunks) && next < i+window {
+			j := next
+			next++
+			key := m.Chunks[j]
+			if pending[key] != nil {
+				continue
+			}
+			b, err := cached(filepath.Join(dir, key), key, m.size(j), scratch)
+			if err != nil {
+				return reused, fmt.Errorf("download chunk %d: %w", j+1, err)
+			}
+			if b != nil {
+				continue
+			}
+			part := scratch[:m.size(j)]
+			local, err := reuseBlock(reuse, j, key, part)
+			if err != nil {
+				return reused, fmt.Errorf("reuse chunk %d: %w", j+1, err)
+			}
+			ch := make(chan block, 1)
+			pending[key] = ch
+			if local {
+				// 窗口内的后续预读会复用 scratch，串行时无需拷贝。
+				if window > 1 {
+					part = bytes.Clone(part)
+				}
+				ch <- block{local: true, data: part}
+				continue
+			}
+			read := func() {
+				data, e := object(ctx, c, chunk, key)
+				ch <- block{data: data, err: e}
+			}
+			if window == 1 {
+				read()
+			} else {
+				wg.Go(read)
+			}
+		}
+
+		if ch := pending[h]; ch != nil {
+			r := <-ch
+			delete(pending, h)
+			if r.err != nil {
+				return reused, fmt.Errorf("download chunk %d: %w", i+1, r.err)
+			}
+			if err := ctx.Err(); err != nil {
+				return reused, err
+			}
+			if int64(len(r.data)) != m.size(i) {
+				return reused, fmt.Errorf("download chunk %d: chunk length mismatch", i+1)
+			}
+			if err := saveChunk(dir, h, r.data); err != nil {
+				return reused, fmt.Errorf("download chunk %d: %w", i+1, err)
+			}
+			if r.local {
+				reused++
+			}
+		} else {
+			reused++
+		}
+		if progress != nil {
+			progress(i+1, len(m.Chunks))
+		}
+	}
+	return reused, nil
+}
+
+// 损坏的块重新读取，以同目录临时文件替换。重启后仍需校验大小和摘要。
+func saveChunk(dir, h string, b []byte) error {
 	tmp, err := os.CreateTemp(dir, ".receive-*")
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer os.Remove(tmp.Name())
 	_, err = tmp.Write(b)
 	if err = errors.Join(err, tmp.Close()); err != nil {
-		return false, err
+		return err
 	}
-	return false, os.Rename(tmp.Name(), path)
+	return os.Rename(tmp.Name(), filepath.Join(dir, h))
 }
