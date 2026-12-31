@@ -5,68 +5,34 @@ package filetransfer
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"strings"
 
+	"github.com/Xiaoxusheng/ternseal/internal/filelayout"
 	"github.com/Xiaoxusheng/ternseal/wire"
 )
 
 const (
-	ChunkSize         = 1 << 20
-	MaxBytes    int64 = 4 << 30
-	root              = "/tern-files/v1/"
-	info              = root + "info"
-	chunk             = root + "chunk/"
-	probe             = root + "probe/"
-	index             = root + "manifest/"
-	signature         = "tern-files-v1"
-	maxManifest       = 300 << 10
+	ChunkSize = filelayout.ChunkSize
+	MaxBytes  = filelayout.MaxBytes
+	root      = filelayout.Root
+	info      = root + "info"
+	chunk     = filelayout.Chunk
+	probe     = root + "probe/"
+	index     = filelayout.Index
+	signature = "tern-files-v1"
 )
 
-type manifest struct {
-	Version int      `json:"version"`
-	Bytes   int64    `json:"bytes"`
-	SHA256  string   `json:"sha256"`
-	Chunks  []string `json:"chunks"`
-}
+type manifest filelayout.Manifest
 
-func digest(p []byte) string {
-	s := sha256.Sum256(p)
-	return hex.EncodeToString(s[:])
-}
-
-func validID(s string) bool {
-	if len(s) != 64 || strings.ToLower(s) != s {
-		return false
-	}
-	_, err := hex.DecodeString(s)
-	return err == nil
-}
-
-// 每段最多 63 字节。内部只对已验证的 64 位小写摘要调用。
-func target(kind, id string) string { return kind + id[:32] + "/" + id[32:] }
-
+func digest(p []byte) string        { return filelayout.Digest(p) }
+func validID(s string) bool         { return filelayout.ValidID(s) }
+func target(kind, id string) string { return filelayout.Target(kind, id) }
 func parseManifest(raw []byte) (manifest, error) {
-	var m manifest
-	bad := errors.New("filetransfer: invalid manifest")
-	if len(raw) > maxManifest || json.Unmarshal(raw, &m) != nil || m.Version != 1 ||
-		m.Bytes < 0 || m.Bytes > MaxBytes || !validID(m.SHA256) || m.Chunks == nil ||
-		int64(len(m.Chunks)) != (m.Bytes+ChunkSize-1)/ChunkSize {
-		return manifest{}, bad
-	}
-	for _, h := range m.Chunks {
-		if !validID(h) {
-			return manifest{}, bad
-		}
-	}
-	canonical, err := json.Marshal(m)
-	if err != nil || !bytes.Equal(raw, canonical) {
-		return manifest{}, bad
-	}
-	return m, nil
+	m, err := filelayout.Parse(raw)
+	return manifest(m), err
 }
+
+func (m manifest) size(i int) int64 { return filelayout.Manifest(m).Size(i) }
 
 // Handle 仅在专用的文件服务上使用。req 已由 Tern 解码校验并完成身份映射。
 // next 仍须执行存储层授权和事务处理。探测与实际读取使用同一资源的读取权限。

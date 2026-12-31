@@ -12,6 +12,9 @@ import (
 // 先执行版本和存在性判断，再执行应用策略。确定性失败也要保存回执。
 func apply(tx *bolt.Tx, id Identity, req wire.Message) (wire.Message, error) {
 	if req.Code == wire.Call {
+		if fileTenant(tx, id.Tenant) {
+			return status(wire.Rejected), nil
+		}
 		return createJob(tx, id, req)
 	}
 	target := req.Fields[wire.Target]
@@ -35,12 +38,36 @@ func apply(tx *bolt.Tx, id Identity, req wire.Message) (wire.Message, error) {
 	if bytes.Equal(target, []byte("/jobs")) || bytes.HasPrefix(target, []byte("/jobs/")) {
 		return status(wire.Rejected), nil
 	}
+	var quota fileQuota
+	if fileTenant(tx, id.Tenant) {
+		if !validFilePut(tx, id, req) {
+			return status(wire.Rejected), nil
+		}
+		var err error
+		quota, err = loadQuota(tx, id.Tenant)
+		if err != nil {
+			return wire.Message{}, err
+		}
+		fits, err := quota.fits(tx, id, uint64(len(req.Body)))
+		if err != nil {
+			return wire.Message{}, err
+		}
+		if !fits {
+			return status(wire.Busy), nil
+		}
+	}
 	if req.Code == wire.Delete {
 		return status(wire.Removed), table.Delete(key)
 	}
 	v, err := saveValue(table, key, req)
 	if err != nil {
 		return wire.Message{}, err
+	}
+	if quota.limit != 0 {
+		quota.used += uint64(len(req.Body))
+		if err := quota.save(tx, id.Tenant); err != nil {
+			return wire.Message{}, err
+		}
 	}
 	return wire.Message{Code: wire.Stored, Fields: map[byte][]byte{wire.Version: v}}, nil
 }

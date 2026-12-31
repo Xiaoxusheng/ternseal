@@ -38,7 +38,10 @@ const usage = `ternseal [options] command [args]
   unpair-client SHA256   remove an additional client
   clients                list configured client grants and revocations
   serve                  listen on the specified local UDP address
+  mirror-init            offline: enable -mirror PATH on an existing server.db
+  mirror-restore         offline: restore -mirror PATH to an absent server.db
   serve-files            serve a dedicated file namespace on this address
+  files-maintain [gc | quota MiB]  inspect files or apply offline maintenance
   new-cert               stage a fresh local certificate and key
   activate-cert FP       activate a staged identity by fingerprint
   replace-peer OLD CERT FP
@@ -78,7 +81,9 @@ type options struct {
 	dir, addr, match, format, input, role string
 	groupCommit, files, public, reconnect bool
 	checkpoint                            string
-	maxDB                                 int64
+	maxDB, recoveryMiB                    int64
+	maxReceipts, maxSeals                 uint64
+	mirror                                string
 }
 
 func main() {
@@ -96,7 +101,7 @@ func main() {
 	flag.StringVar(&o.checkpoint, "checkpoint", "", "local name for durable -reconnect subscribe progress")
 	flag.IntVar(&o.downloadWindow, "download-window", 0, "download: read up to 1..4 chunks at once (0 uses serial default)")
 	flag.StringVar(&o.reuseFile, "reuse-file", "", "download: reuse verified matching blocks from this local file")
-	flag.Int64Var(&o.maxDB, "max-db-mib", 0, "public server database high-water mark in MiB (default 1024)")
+	registerStoreFlags(flag.CommandLine, &o)
 	flag.Usage = func() { fmt.Fprintln(os.Stderr, usage); flag.PrintDefaults() }
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -136,10 +141,17 @@ func run(ctx context.Context, o options, args []string) error {
 	if err = validateOptions(o, cmd, args); err != nil {
 		return err
 	}
+	if err = validateStoreOptions(o, cmd, args); err != nil {
+		return err
+	}
 	ctx = clientContext(ctx, o)
 	switch cmd {
 	case "new-cert", "activate-cert", "replace-peer", "revoke-client":
 		return manageIdentity(o, cmd, args)
+	case "mirror-init", "mirror-restore":
+		return maintainMirror(o, cmd)
+	case "files-maintain":
+		return maintainFiles(o, args)
 	case "gateway":
 		return runGateway(ctx, o, args)
 	case "stream-adaptive", "watch-adaptive":
@@ -407,23 +419,35 @@ type memberAccess interface {
 }
 
 func openStore(dir, role string, groupCommit bool, clients memberAccess) (*store.Store, error) {
-	return openLimitedStore(dir, role, groupCommit, clients, 0)
+	return openLimitedStore(options{dir: dir, role: role, groupCommit: groupCommit}, clients)
 }
-func openLimitedStore(dir, role string, groupCommit bool, clients memberAccess, limit int64) (*store.Store, error) {
-	service := "local-tern-demo"
-	if role == "server" {
-		fp, err := lanpki.Fingerprint(filepath.Join(dir, "server.crt"))
-		if err != nil {
-			return nil, err
-		}
-		service = "ternseal-lan-" + fp
+
+func storeService(dir, role string) (string, error) {
+	if role != "server" {
+		return "local-tern-demo", nil
 	}
-	return store.Open(filepath.Join(dir, "server.db"), store.Options{
-		Service:     service,
-		MaxDBBytes:  limit,
-		GroupCommit: groupCommit,
+	fp, err := lanpki.Fingerprint(filepath.Join(dir, "server.crt"))
+	if err != nil {
+		return "", err
+	}
+	return "ternseal-lan-" + fp, nil
+}
+
+func openLimitedStore(o options, clients memberAccess) (*store.Store, error) {
+	service, err := storeService(o.dir, o.role)
+	if err != nil {
+		return nil, err
+	}
+	return store.Open(filepath.Join(o.dir, "server.db"), store.Options{
+		Service:                 service,
+		MaxDBBytes:              o.maxBytes(),
+		GroupCommit:             o.groupCommit,
+		MaxReceiptsPerPrincipal: o.maxReceipts,
+		MaxSealsPerPrincipal:    o.maxSeals,
+		RecoveryReserveBytes:    o.recoveryMiB << 20,
+		MirrorPath:              o.mirror,
 		Authorize: func(id store.Identity, req wire.Message) bool {
-			if role != "server" {
+			if o.role != "server" {
 				return (id.Tenant == "demo" || id.Tenant == "files-demo") && id.Principal == localpki.ClientName
 			}
 			access := clients.Access(id.Principal)
@@ -473,7 +497,7 @@ func listen(o options) (*tern.Server, *store.Store, error) {
 	if _, err = os.Stat(filepath.Join(o.dir, "server.db")); err != nil {
 		return nil, nil, err
 	}
-	db, err := openLimitedStore(o.dir, o.role, o.groupCommit, clients, o.maxBytes())
+	db, err := openLimitedStore(o, clients)
 	if err != nil {
 		return nil, nil, err
 	}

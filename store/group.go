@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	maxGroup  = 16
-	maxQueued = 128
+	maxGroup      = 16
+	maxQueued     = 128
+	recoverySlots = 8
 )
 
 type writeRequest struct {
@@ -33,6 +34,10 @@ type writeQueue struct {
 // 接力处理已有请求。没有后台线程或攒批计时器，队列锁不覆盖存储操作与鉴权。
 func (s *Store) submit(op *writeRequest) wire.Message {
 	q := &s.queue
+	limit := maxQueued
+	if (s.opts.receiptLimits() || s.opts.RecoveryReserveBytes > 0) && op.req.Code != wire.Check && op.req.Code != wire.Seal {
+		limit -= recoverySlots
+	}
 	q.mu.Lock()
 	var group []*writeRequest
 	switch {
@@ -40,7 +45,7 @@ func (s *Store) submit(op *writeRequest) wire.Message {
 		q.active = true
 		q.mu.Unlock()
 		group = []*writeRequest{op}
-	case len(q.pending) >= maxQueued:
+	case len(q.pending) >= limit:
 		q.mu.Unlock()
 		return status(wire.Busy)
 	default:
@@ -86,10 +91,11 @@ func (q *writeQueue) advance() {
 
 // 一组只执行一次 Update，不使用失败时可能重跑回调的 Batch。
 // 同组内按入队顺序裁决，任何存储失败均不能返回本组暂存的业务结果。
-func (s *Store) commit(group []*writeRequest) {
+// 第二个返回值明确区分已知回滚后补写成功和本地提交结果未知。
+func (s *Store) commitLocal(group []*writeRequest) (uint64, bool) {
+	expiry := uint64(math.MaxUint64)
 	var end uint64
 	err := s.db.Update(func(tx *bolt.Tx) error {
-		expiry := uint64(math.MaxUint64)
 		var failure error
 		for _, op := range group {
 			if !s.opts.Authorize(op.id, op.req) {
@@ -118,17 +124,22 @@ func (s *Store) commit(group []*writeRequest) {
 		return nil
 	})
 	if err == nil {
-		return
+		if expiry == math.MaxUint64 {
+			return 0, true
+		}
+		return expiry, true
 	}
 	// 跨期或回拨引发的整组回滚也撤销了本组的时钟水位。另行保存最大值，
 	// 防止重启后旧请求重新获得执行资格。回拨和保存失败一律不报告终态。
 	expired := errors.Is(err, errExpired)
-	if expired || errors.Is(err, errClockRollback) {
+	safe := expired || errors.Is(err, errClockRollback)
+	if safe {
 		if e := s.db.Update(func(tx *bolt.Tx) error {
 			m := tx.Bucket(meta)
 			return m.SetSequence(max(m.Sequence(), s.floor))
 		}); e != nil {
 			expired = false
+			safe = false
 		}
 	}
 	for _, op := range group {
@@ -142,4 +153,5 @@ func (s *Store) commit(group []*writeRequest) {
 			op.response = status(wire.Unavailable)
 		}
 	}
+	return 0, safe
 }

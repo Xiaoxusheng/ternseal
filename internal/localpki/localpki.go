@@ -24,6 +24,11 @@ const (
 // Generate 为本次演示创建独立 CA 和一对身份，证书有效期为 30 天。
 // CA 私钥只在签发时使用。目录内已有的证书、密钥及无关文件均不覆盖。
 func Generate(dir string) error {
+	return GenerateAliases(dir)
+}
+
+// GenerateAliases 只给测试服务端证书增加备用 DNS 名，保留原客户端身份。
+func GenerateAliases(dir string, aliases ...string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -69,6 +74,9 @@ func Generate(dir string) error {
 			NotAfter:    ca.NotAfter,
 			KeyUsage:    x509.KeyUsageDigitalSignature,
 			ExtKeyUsage: []x509.ExtKeyUsage{spec.usage},
+		}
+		if spec.role == "server" {
+			leaf.DNSNames = append(leaf.DNSNames, aliases...)
 		}
 		certDER, err := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey)
 		if err != nil {

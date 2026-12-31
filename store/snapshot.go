@@ -27,6 +27,13 @@ type SnapshotRecord struct {
 // 目标必须是私有目录中的新文件。长时间复制可能阻塞数据库扩容。
 func (s *Store) Backup(path string) (SnapshotRecord, error) {
 	var record SnapshotRecord
+	if g := s.mirror; g != nil {
+		g.mu.RLock()
+		defer g.mu.RUnlock()
+		if !g.available() {
+			return record, errHistory
+		}
+	}
 	err := publishSnapshot(path, func(f *os.File) error {
 		h := sha256.New()
 		return s.db.View(func(tx *bolt.Tx) error {
@@ -75,28 +82,24 @@ func RestoreSnapshot(src, dst string, latest SnapshotRecord) error {
 			return fmt.Errorf("%w: snapshot digest mismatch", errHistory)
 		}
 		return nil
-	}, func(path string) error {
-		db, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true, Timeout: time.Second})
-		if err != nil {
-			return err
+	}, func(path string) error { return verifySnapshot(path, latest, false) })
+}
+
+func verifySnapshot(path string, latest SnapshotRecord, mirrored bool) error {
+	db, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true, Timeout: time.Second})
+	if err != nil {
+		return err
+	}
+	check := db.View(func(tx *bolt.Tx) error {
+		m := tx.Bucket(meta)
+		if tx.ID() != latest.TxID || tx.Size() != latest.Bytes || m == nil || (mirrored && len(m.Get(mirrorKey)) != 16) ||
+			!bytes.Equal(m.Get(serviceKey), []byte(latest.Service)) ||
+			tx.Bucket(resources) == nil || tx.Bucket(jobs) == nil || tx.Bucket(receipts) == nil {
+			return fmt.Errorf("%w: snapshot metadata mismatch", errHistory)
 		}
-		check := db.View(func(tx *bolt.Tx) error {
-			m := tx.Bucket(meta)
-			if tx.ID() != latest.TxID || tx.Size() != latest.Bytes || m == nil ||
-				!bytes.Equal(m.Get(serviceKey), []byte(latest.Service)) ||
-				tx.Bucket(resources) == nil || tx.Bucket(jobs) == nil || tx.Bucket(receipts) == nil {
-				return fmt.Errorf("%w: snapshot metadata mismatch", errHistory)
-			}
-			var first error
-			for problem := range tx.Check() {
-				if first == nil {
-					first = problem
-				}
-			}
-			return first
-		})
-		return errors.Join(check, db.Close())
+		return checkPages(tx)
 	})
+	return errors.Join(check, db.Close())
 }
 
 // 在目标目录内暂存。通过硬链接发布完整文件，避免覆盖已存在的业务库。

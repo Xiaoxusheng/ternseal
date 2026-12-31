@@ -107,3 +107,42 @@ return saveRecord(record)
 go test -count=3 -run '^TestRestoreSnapshot$' ./store
 go test -count=3 -run '^TestLostResponseAnd(Restore|Restart)$' .
 ```
+
+## 小库同步镜像与人工接管
+
+普通请求的 `serve` 可选择把**唯一可写节点**与一份外部权威镜像绑定。目标是对照完整历史后再接管，适用于小型配置和任务登记服务。每一组带 Op 的请求会先提交到本地 bbolt，再把全库快照、摘要、事务号和已观察到的时间水位同步提交到另一份 bbolt。同步期间不暴露暂存结果。镜像发布失败会停止本实例的读、写和备份，调用方保留原票号。读写请求不能据此推断事务是否已提交。
+
+**前提**　镜像必须位于可独占挂载、保证同步落盘并由部署方防止回滚的独立卷。只允许一个挂载者。不能让两台机器同时通过网络文件系统打开 bbolt。切换前须在存储或计算层隔离旧主，撤销它的写入能力。两个库一同被替换为旧版本、两个节点分别持有可写卷副本或本地管理员改写所有校验数据，超出本机制的检测范围。没有分布式选主或自动故障切换。
+
+### 启用
+
+预先初始化普通请求服务，完全停写并核对独立备份。下面的 `STATE` 是已有身份和 `server.db` 的私有状态目录，`VOLUME/head.db` 为专用卷上的新文件。示例沿用受控本机入口。实际接入还须保持原有地址、认证、准入及容量参数。
+
+```sh
+ternseal -dir STATE -mirror VOLUME/head.db mirror-init
+ternseal -dir STATE -mirror VOLUME/head.db serve
+```
+
+- 只对已有、页分配小于 16 MiB 的普通请求库执行一次初始化。文件服务使用单独目录。已标记的库拒绝无镜像打开，缺少任一文件时不会自动重新初始化。启用前保留旧备份，初始化中断时停写核查，不能直接重跑或删除标记。
+- 业务库准入水位最高 16 MiB，若配置更低按低值执行。它按事务开始时已分配的页计算，一组写入可超出该值。全量镜像单次最多 64 MiB，超出则拒绝发布。两端均需预留写放大和空闲页，不能用该水位代替文件系统配额。此模式不适合大库或高吞吐写入。
+- Go 对应接口为 `store.EnableMirror`、`store.Options.MirrorPath`、`store.RestoreMirror`。多个入口须共用一个已打开的 Store、一致的逻辑服务标识、主体映射和授权规则。普通快照没有镜像中最后一次发布时的独立时间水位，恢复快照后仍要和当前权威镜像核对。
+
+### 接管或恢复
+
+1. 停止流量，隔离旧写入端。确认外部卷的身份、完整性、时间和最近进度。如无可信依据，保持停写并对账。
+2. 在新节点独占挂载同一个卷。通过已验证的私有部署流程提供相同服务身份和授权。CLI 配对服务需要保留原始服务证书用于识别写入域。保存任何旧库作为取证副本，确保目标 `STATE/server.db` 不存在。
+3. 执行恢复。程序检查镜像记录、全量摘要、库结构、服务与事务号，只向新路径发布完整的业务库。若本地历史领先、落后或摘要不同，带镜像的服务启动会失败。不得跳过检查从旧副本开写。
+
+```sh
+ternseal -dir STATE -mirror VOLUME/head.db mirror-restore
+ternseal -dir STATE -mirror VOLUME/head.db serve
+```
+
+4. 先查已知票号和业务计数，再开放新写入。保留原服务地址、名称、信任根和客户端身份。更换这些绑定时客户端日志会拒绝自动恢复，不要改写票号或自动重发旧请求。遇到 `UNAVAILABLE` 先排除介质或时钟异常，未确认的请求按原 Op 查询和对账。
+
+在仓库根目录运行以下测试。跨主机演练的边界和结果见[试验记录](TRIAL.md#跨主机接管)。
+
+```sh
+go test -count=1 -run 'TestMirror|TestFileHistoryRejectsMirror' ./store ./cmd/tern
+go test -count=1 -run TestAliasTakeover ./benchmarks/takeover
+```

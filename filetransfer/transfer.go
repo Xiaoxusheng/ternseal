@@ -257,10 +257,6 @@ func (o DownloadOptions) Download(ctx context.Context, c Peer, id, dst, cache st
 	return Result{ID: id, SHA256: m.SHA256, Bytes: m.Bytes, Chunks: len(m.Chunks), Reused: result.Reused}, nil
 }
 
-func (m manifest) size(i int) int64 {
-	return min(int64(ChunkSize), m.Bytes-int64(i)*ChunkSize)
-}
-
 // 网络传输期间只写私有缓存。全部收到后才在目标目录组装，复验每块和全文件。
 func publish(ctx context.Context, m manifest, dst, dir string, scratch []byte) (err error) {
 	if err = ctx.Err(); err != nil {

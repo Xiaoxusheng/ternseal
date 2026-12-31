@@ -40,13 +40,13 @@ func (s *Store) clock(tx *bolt.Tx) (uint64, error) {
 
 // 按 Op 的大端时间排序，在每次带 Op 的访问中顺便回收一小批过期项。
 // 不对未过期记录做容量淘汰。空闲时无需常驻后台线程。
-func collect(bucket *bolt.Bucket, now uint64) error {
+func collect(bucket, usage *bolt.Bucket, now uint64) error {
 	if now < keepMS {
 		return nil
 	}
 	c := bucket.Cursor()
 	for range gcBatch {
-		k, _ := c.First()
+		k, v := c.First()
 		if k == nil {
 			break
 		}
@@ -55,6 +55,11 @@ func collect(bucket *bolt.Bucket, now uint64) error {
 		}
 		if binary.BigEndian.Uint64(k) > now-keepMS {
 			break
+		}
+		if usage != nil {
+			if err := releaseReceipt(usage, k, v); err != nil {
+				return err
+			}
 		}
 		// 删除后重新定位，避免光标跳过相邻键。
 		if err := c.Delete(); err != nil {
@@ -102,7 +107,14 @@ func (s *Store) decide(tx *bolt.Tx, id Identity, req wire.Message, raw []byte, e
 		return wire.Message{}, err
 	}
 	log := tx.Bucket(receipts)
-	if err = collect(log, now); err != nil {
+	var usage *bolt.Bucket
+	if s.opts.receiptLimits() {
+		usage = tx.Bucket(receiptUsage)
+		if usage == nil {
+			return wire.Message{}, errHistory
+		}
+	}
+	if err = collect(log, usage, now); err != nil {
 		return wire.Message{}, err
 	}
 	op := req.Fields[wire.Op]
@@ -123,15 +135,34 @@ func (s *Store) decide(tx *bolt.Tx, id Identity, req wire.Message, raw []byte, e
 	if req.Code == wire.Check {
 		return status(wire.Unseen), nil
 	}
-	if s.opts.MaxDBBytes > 0 && tx.Size() >= s.opts.MaxDBBytes {
-		return status(wire.Busy), nil
-	}
-	resp := status(wire.Sealed)
-	if req.Code != wire.Seal {
+	limit := s.opts.MaxDBBytes
+	seal := req.Code == wire.Seal
+	if !seal {
+		// 已过首次受理窗口的空键应直接返回 EXPIRED，避免客户端因配额继续重试。
 		if now >= t && now-t >= firstWriteMS {
 			return status(wire.Expired), nil
 		}
+		limit -= s.opts.RecoveryReserveBytes
+	}
+	if limit > 0 && tx.Size() >= limit {
+		return status(wire.Busy), nil
+	}
+	principal := key[len(op):]
+	var counts receiptCounts
+	if usage != nil {
+		if counts, err = decodeCounts(usage.Get(principal)); err != nil {
+			return wire.Message{}, err
+		}
+		if counts.full(s.opts, seal) {
+			return status(wire.Busy), nil
+		}
+	}
+	resp := status(wire.Sealed)
+	if !seal {
 		resp, err = apply(tx, id, req)
+		if err == nil && resp.Code == wire.Busy {
+			return resp, nil
+		}
 		if err != nil {
 			return wire.Message{}, err
 		}
@@ -142,6 +173,11 @@ func (s *Store) decide(tx *bolt.Tx, id Identity, req wire.Message, raw []byte, e
 	}
 	if err = log.Put(key, append(prefix, encoded...)); err != nil {
 		return wire.Message{}, err
+	}
+	if usage != nil {
+		if err = counts.update(usage, principal, seal, true); err != nil {
+			return wire.Message{}, err
+		}
 	}
 	// 只有本事务新增的回执受提交时限约束。整组完成后再统一采样时钟。
 	*expiry = min(*expiry, t+keepMS)
