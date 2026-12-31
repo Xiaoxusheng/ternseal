@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -28,6 +29,7 @@ import (
 type options struct {
 	rounds, reads, writes int
 	group                 bool
+	journalDelay          time.Duration
 }
 
 func main() {
@@ -36,6 +38,7 @@ func main() {
 	flag.IntVar(&o.reads, "reads", 5000, "timed reads per case")
 	flag.IntVar(&o.writes, "writes", 400, "timed synchronous writes per case")
 	flag.BoolVar(&o.group, "group", false, "enable store group commit on all three transports")
+	flag.DurationVar(&o.journalDelay, "journal", 0, "client journal batch delay, e.g. 1ms (PUT only, requires -tags terncompare)")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	fmt.Fprintf(os.Stderr, "%s %s/%s GOMAXPROCS=%d\n", runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0))
@@ -52,8 +55,8 @@ const target = "/bench"
 var payload = bytes.Repeat([]byte{0xa5}, 1024)
 
 func run(ctx context.Context, o options, output io.Writer) (err error) {
-	if o.rounds < 1 || o.reads < 8 || o.writes < 8 {
-		return errors.New("require rounds >= 1, reads and writes >= 8")
+	if o.rounds < 1 || o.writes < 8 || o.journalDelay < 0 || (o.journalDelay == 0 && o.reads < 8) {
+		return errors.New("require rounds >= 1, active operation counts >= 8 and a nonnegative journal delay")
 	}
 	root, err := os.MkdirTemp("", "tern-compare-*")
 	if err != nil {
@@ -63,13 +66,21 @@ func run(ctx context.Context, o options, output io.Writer) (err error) {
 	if err := localpki.Generate(root); err != nil {
 		return err
 	}
-	if _, err = fmt.Fprintln(output, "round,protocol,group,method,bytes,workers,success,seconds,rps,p50_ms,p95_ms,p99_ms,handshakes"); err != nil {
+	header := "round,protocol,group,method,bytes,workers,success,seconds,rps,p50_ms,p95_ms,p99_ms,handshakes"
+	methods := []wire.Code{wire.Read, wire.Put}
+	suffix := ""
+	if o.journalDelay > 0 {
+		methods = []wire.Code{wire.Put}
+		header += ",journal_delay_ns"
+		suffix = fmt.Sprintf(",%d", o.journalDelay.Nanoseconds())
+	}
+	if _, err = fmt.Fprintln(output, header); err != nil {
 		return err
 	}
 	protocols := []string{"tern", "http2", "grpc"}
 	for round := 1; round <= o.rounds; round++ {
 		for _, workers := range []int{1, 8} {
-			for _, method := range []wire.Code{wire.Read, wire.Put} {
+			for _, method := range methods {
 				n := o.reads
 				if method == wire.Put {
 					n = o.writes
@@ -77,12 +88,12 @@ func run(ctx context.Context, o options, output io.Writer) (err error) {
 				for i := range protocols {
 					protocol := protocols[(i+round-1)%len(protocols)]
 					start := fmt.Sprintf("%d,%s,%t,%s,%d,%d", round, protocol, o.group, method, len(payload), workers)
-					res, err := measure(ctx, root, protocol, o.group, method, workers, n)
+					res, err := measure(ctx, root, protocol, o, method, workers, n)
 					if err != nil {
 						return fmt.Errorf("%s: %w", start, err)
 					}
-					if _, err = fmt.Fprintf(output, "%s,%d,%.6f,%.3f,%.6f,%.6f,%.6f,%d\n", start, n,
-						res.elapsed.Seconds(), float64(n)/res.elapsed.Seconds(), res.p50, res.p95, res.p99, res.handshakes); err != nil {
+					if _, err = fmt.Fprintf(output, "%s,%d,%.6f,%.3f,%.6f,%.6f,%.6f,%d%s\n", start, n,
+						res.elapsed.Seconds(), float64(n)/res.elapsed.Seconds(), res.p50, res.p95, res.p99, res.handshakes, suffix); err != nil {
 						return err
 					}
 				}
@@ -98,7 +109,9 @@ type result struct {
 	handshakes    int32
 }
 
-func measure(ctx context.Context, root, protocol string, group bool, method wire.Code, workers, n int) (r result, err error) {
+type submit func(context.Context, wire.Message) (string, wire.Message, error)
+
+func measure(ctx context.Context, root, protocol string, o options, method wire.Code, workers, n int) (r result, err error) {
 	s, err := localpki.Server(root)
 	if err != nil {
 		return r, err
@@ -107,18 +120,12 @@ func measure(ctx context.Context, root, protocol string, group bool, method wire
 	if err != nil {
 		return r, err
 	}
-	var handshakes atomic.Int32
-	c.VerifyConnection = func(cs tls.ConnectionState) error {
-		if cs.Version != tls.VersionTLS13 || cs.DidResume || len(cs.VerifiedChains) == 0 || handshakes.Add(1) != 1 {
-			return errors.New("expected one verified TLS 1.3 connection")
-		}
-		return nil
-	}
-	// 每场独立建库。服务端执行同一授权与同步事务，不将客户端日志计入任何一组。
+	handshakes := expectHandshake(c)
+	// 每场独立建库。三种传输共用相同授权与持久化配置。
 	id := store.Identity{Tenant: "bench", Principal: localpki.ClientName}
 	name := filepath.Join(root, "store.db")
 	db, err := store.Open(name, store.Options{
-		Service: "bench", GroupCommit: group,
+		Service: "bench", GroupCommit: o.group,
 		Authorize: func(actual store.Identity, _ wire.Message) bool { return actual == id },
 	})
 	if err != nil {
@@ -137,6 +144,27 @@ func measure(ctx context.Context, root, protocol string, group bool, method wire
 		return r, err
 	}
 	defer func() { err = errors.Join(err, client.close()) }()
+	return measureSession(ctx, root, o, method, workers, n, client, &handled, handshakes, scopeFor(protocol, s.Certificates[0].Certificate[0], c))
+}
+
+func expectHandshake(c *tls.Config) *atomic.Int32 {
+	var handshakes atomic.Int32
+	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if cs.Version != tls.VersionTLS13 || cs.DidResume || len(cs.VerifiedChains) == 0 || handshakes.Add(1) != 1 {
+			return errors.New("expected one verified TLS 1.3 connection")
+		}
+		return nil
+	}
+	return &handshakes
+}
+
+func scopeFor(protocol string, serverCert []byte, c *tls.Config) [32]byte {
+	return sha256.Sum256(fmt.Appendf(nil, "bench/%s/%x/%x", protocol, sha256.Sum256(serverCert), sha256.Sum256(c.Certificates[0].Certificate[0])))
+}
+
+// 同机与跨机复用计时、写入、回执核验和本地日志重开流程。
+// 跨机时 handled 由服务端在该场结束时独立核对。
+func measureSession(ctx context.Context, root string, o options, method wire.Code, workers, n int, client session, handled *atomic.Int64, handshakes *atomic.Int32, scope [32]byte) (r result, err error) {
 	// 预置同一热资源并完成握手。每个 PUT 都用独立操作号。
 	seed, err := tern.NewWrite(wire.Put, target, 1, payload, nil)
 	if err != nil {
@@ -152,6 +180,27 @@ func measure(ctx context.Context, root, protocol string, group bool, method wire
 	warm := min(n/10, 64)
 	versions := make([][16]byte, n+warm)
 	var first wire.Message
+	var journal *tern.Journal
+	var write submit
+	var tickets []string
+	journalPath := filepath.Join(root, "client.db")
+	if o.journalDelay > 0 {
+		journal, err = tern.OpenJournalWithOptions(journalPath, tern.JournalOptions{MaxBatchDelay: o.journalDelay})
+		if err != nil {
+			return r, err
+		}
+		defer func() {
+			if journal != nil {
+				err = errors.Join(err, journal.Close())
+			}
+			err = errors.Join(err, os.Remove(journalPath))
+		}()
+		write, err = journalWriter(journal, scope, client.call)
+		if err != nil {
+			return r, err
+		}
+		tickets = make([]string, len(versions))
+	}
 	op := func(ctx context.Context, i int) error {
 		if method == wire.Read {
 			return read(ctx, client.call, initial.Fields[wire.Version])
@@ -160,7 +209,12 @@ func measure(ctx context.Context, root, protocol string, group bool, method wire
 		if err != nil {
 			return err
 		}
-		res, err := client.call(ctx, req)
+		var res wire.Message
+		if write == nil {
+			res, err = client.call(ctx, req)
+		} else {
+			tickets[i], res, err = write(ctx, req)
+		}
 		if err != nil {
 			return err
 		}
@@ -182,7 +236,7 @@ func measure(ctx context.Context, root, protocol string, group bool, method wire
 	if err != nil {
 		return r, err
 	}
-	if handled.Load() != int64(1+warm+n) {
+	if handled != nil && handled.Load() != int64(1+warm+n) {
 		return r, errors.New("unexpected request count")
 	}
 	if method == wire.Put {
@@ -193,6 +247,27 @@ func measure(ctx context.Context, root, protocol string, group bool, method wire
 				return r, errors.New("empty or repeated version")
 			}
 			seen[v] = true
+		}
+		if journal != nil {
+			// 关闭并重开客户端日志，逐张票号核对落盘的终态和对应版本。
+			err = journal.Close()
+			journal = nil
+			if err != nil {
+				return r, err
+			}
+			journal, err = tern.OpenJournal(journalPath)
+			if err != nil {
+				return r, err
+			}
+			for i, ticket := range tickets {
+				m, ok, err := journal.Result(ticket)
+				if err != nil {
+					return r, fmt.Errorf("journal entry %d: %w", i, err)
+				}
+				if !ok || m.Code != wire.Stored || !bytes.Equal(m.Fields[wire.Version], versions[i][:]) {
+					return r, fmt.Errorf("missing or incorrect persisted receipt at %d", i)
+				}
+			}
 		}
 		ref, err := tern.Reference(first, wire.Check)
 		if err != nil {

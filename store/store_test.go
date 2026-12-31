@@ -60,7 +60,7 @@ func message(method wire.Code, path string, n uint64) wire.Message {
 	return m
 }
 
-func requestRef(t *testing.T, method wire.Code, m wire.Message) wire.Message {
+func requestRef(t testing.TB, method wire.Code, m wire.Message) wire.Message {
 	t.Helper()
 	raw, err := wire.Encode(m)
 	if err != nil {

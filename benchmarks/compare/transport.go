@@ -89,11 +89,21 @@ func receive(req wire.Message, src io.Reader) (wire.Message, error) {
 }
 
 func httpSession(ln net.Listener, s, c *tls.Config, h tern.Handler) session {
+	stop := httpServer(ln, s, h)
+	client := httpClient(ln.Addr().String(), c, nil)
+	return session{client.call, func() error { return errors.Join(client.close(), stop()) }}
+}
+
+func httpOnly() *http.Protocols {
 	// 仅允许 TLS 上的 HTTP/2，禁止退回 HTTP/1.1 或经环境代理转发。
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
+	return protocols
+}
+
+func httpServer(ln net.Listener, s *tls.Config, h tern.Handler) func() error {
 	srv := &http.Server{
-		Protocols: protocols, TLSConfig: s, ReadHeaderTimeout: 10 * time.Second,
+		Protocols: httpOnly(), TLSConfig: s, ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.ProtoMajor != 2 || r.TLS == nil || r.Method != http.MethodPost || r.URL.Path != "/exchange" {
 				http.Error(w, "unexpected request", http.StatusBadRequest)
@@ -110,8 +120,18 @@ func httpSession(ln net.Listener, s, c *tls.Config, h tern.Handler) session {
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.ServeTLS(ln, "", "") }()
-	tr := &http.Transport{Protocols: protocols, TLSClientConfig: c, MaxConnsPerHost: 1, DisableCompression: true}
-	url := "https://" + ln.Addr().String() + "/exchange"
+	return func() error {
+		err := srv.Close()
+		if e := <-done; !errors.Is(e, http.ErrServerClosed) {
+			return errors.Join(err, e)
+		}
+		return err
+	}
+}
+
+func httpClient(addr string, c *tls.Config, dial func(context.Context, string, string) (net.Conn, error)) session {
+	tr := &http.Transport{DialContext: dial, Protocols: httpOnly(), TLSClientConfig: c, MaxConnsPerHost: 1, DisableCompression: true}
+	url := "https://" + addr + "/exchange"
 	call := func(ctx context.Context, req wire.Message) (wire.Message, error) {
 		raw, err := wire.Encode(req)
 		if err != nil {
@@ -134,24 +154,22 @@ func httpSession(ln net.Listener, s, c *tls.Config, h tern.Handler) session {
 		}
 		return receive(req, resp.Body)
 	}
-	return session{call, func() error {
-		tr.CloseIdleConnections()
-		err := srv.Close()
-		if e := <-done; !errors.Is(e, http.ErrServerClosed) {
-			return errors.Join(err, e)
-		}
-		return err
-	}}
+	return session{call, func() error { tr.CloseIdleConnections(); return nil }}
 }
 
+const method = "/bench.Transport/Exchange"
+
 func grpcSession(ln net.Listener, s, c *tls.Config, h tern.Handler) (session, error) {
-	const method = "/bench.Transport/Exchange"
-	conn, err := grpc.NewClient("passthrough:///"+ln.Addr().String(),
-		grpc.WithTransportCredentials(credentials.NewTLS(c)), grpc.WithDisableRetry(), grpc.WithNoProxy())
+	client, err := grpcClient(ln.Addr().String(), c)
 	if err != nil {
 		ln.Close()
 		return session{}, err
 	}
+	stop := grpcServer(ln, s, h)
+	return session{client.call, func() error { return errors.Join(client.close(), stop()) }}, nil
+}
+
+func grpcServer(ln net.Listener, s *tls.Config, h tern.Handler) func() error {
 	// 使用标准 protobuf BytesValue 包装同一个二进制信封，包含真实的一元 RPC 开销。
 	serve := func(_ any, ctx context.Context, decode func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
 		input := new(wrapperspb.BytesValue)
@@ -179,6 +197,15 @@ func grpcSession(ln net.Listener, s, c *tls.Config, h tern.Handler) (session, er
 	}, nil)
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
+	return func() error { srv.Stop(); return <-done }
+}
+
+func grpcClient(addr string, c *tls.Config, extra ...grpc.DialOption) (session, error) {
+	options := []grpc.DialOption{grpc.WithTransportCredentials(credentials.NewTLS(c)), grpc.WithDisableRetry(), grpc.WithNoProxy()}
+	conn, err := grpc.NewClient("passthrough:///"+addr, append(options, extra...)...)
+	if err != nil {
+		return session{}, err
+	}
 	call := func(ctx context.Context, req wire.Message) (wire.Message, error) {
 		raw, err := wire.Encode(req)
 		if err != nil {
@@ -192,9 +219,5 @@ func grpcSession(ln net.Listener, s, c *tls.Config, h tern.Handler) (session, er
 		}
 		return receive(req, bytes.NewReader(out.Value))
 	}
-	return session{call, func() error {
-		e := conn.Close()
-		srv.Stop()
-		return errors.Join(e, <-done)
-	}}, nil
+	return session{call, conn.Close}, nil
 }

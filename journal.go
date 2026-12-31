@@ -130,6 +130,10 @@ func load(b *bolt.Bucket, id string) (entry, wire.Message, error) {
 
 // Prepare 先落盘再返回本地票号。调用方应保存票号，用 Send 发出原请求。
 func (j *Journal) Prepare(c *Client, req wire.Message) (string, error) {
+	return j.prepare(c.scope, req)
+}
+
+func (j *Journal) prepare(scope [32]byte, req wire.Message) (string, error) {
 	if req.Code < wire.Put || req.Code > wire.Call {
 		return "", errors.New("tern: only original writes can be journaled")
 	}
@@ -145,12 +149,12 @@ func (j *Journal) Prepare(c *Client, req wire.Message) (string, error) {
 			if err != nil {
 				return err
 			}
-			if prev.Scope != c.scope || !bytes.Equal(prev.Original, raw) {
+			if prev.Scope != scope || !bytes.Equal(prev.Original, raw) {
 				return errors.New("tern: conflicting intent")
 			}
 			return nil
 		}
-		return (entry{Scope: c.scope, Original: raw}).save(b, id)
+		return (entry{Scope: scope, Original: raw}).save(b, id)
 	})
 	if err != nil {
 		return "", err
@@ -243,6 +247,10 @@ func (j *Journal) Seal(ctx context.Context, c *Client, id string) (wire.Message,
 }
 
 func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire.Code, automatic bool) (wire.Message, error) {
+	return j.attemptVia(ctx, c.scope, c.RoundTrip, id, action, automatic)
+}
+
+func (j *Journal) attemptVia(ctx context.Context, scope [32]byte, roundTrip func(context.Context, wire.Message) (wire.Message, error), id string, action wire.Code, automatic bool) (wire.Message, error) {
 	var original, local wire.Message
 	// 原写入和 CHECK 只读快照。手动 SEAL 必须在发包前提交停止决定。
 	// 已获准的在途请求与 SEAL 由服务端按同一 Op 裁决。
@@ -256,7 +264,7 @@ func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire
 		if err != nil {
 			return err
 		}
-		if e.Scope != c.scope {
+		if e.Scope != scope {
 			return errors.New("tern: service or client identity changed")
 		}
 		original = req
@@ -291,7 +299,7 @@ func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire
 			return wire.Message{}, err
 		}
 	}
-	res, err := c.RoundTrip(ctx, send)
+	res, err := roundTrip(ctx, send)
 	if err != nil {
 		if automatic {
 			return wire.Message{}, &exchangeError{err}
