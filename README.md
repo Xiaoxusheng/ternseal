@@ -12,6 +12,8 @@ TernSeal 是用 Go 实现的可靠通信协议，支持内网部署和显式启�
 
 ## 性能实测
 
+[公网 IPv6 跨机对照](docs/PERFORMANCE.md#公网-ipv6-跨机对照)采用 1 KiB PUT、8 并发、双端日志落盘和服务端组提交。三轮中位吞吐为 TernSeal 104.4、HTTP/2 111.4、gRPC 129.3 次/秒。各场只有 96 笔计时写入，三轮吞吐范围重叠。另有 [Windows 与 Linux 双端持久化回环数据](docs/PERFORMANCE.md#三协议双端持久化对照)。
+
 ### Linux 服务器对照
 
 同一台服务器上复用一条双向 TLS 1.3 连接，1 KiB 正文、8 并发、三轮中位数，单位为次/秒。三种传输共用业务逻辑、版本和回执，PUT 均在服务端同步落盘。此表不计客户端日志。
@@ -84,7 +86,7 @@ Windows 本机回环、QUIC 双向 TLS、1 KiB 正文，三轮中位值如下。
 ./ternseal -addr 192.168.1.20:7443 download MANIFEST_ID received.mp4
 ```
 
-将 `MANIFEST_ID` 换成上传结果的 `id`。文件模式每块最多 1 MiB，单文件上限 4 GiB。中断后重跑相同命令即可续传。更新已有文件时可在 `download` 前加 `-reuse-file old.mp4`，只下载内容不同的分块。支持用 `-download-window 3` 在同一连接上预读。下载校验完整内容且拒绝覆盖已有文件。只用于可信组内的文件传输，尚不支持自动回收分块。详见[本机试用和传输限制](docs/FILES.md)。
+将 `MANIFEST_ID` 换成上传结果的 `id`。文件模式每块最多 1 MiB，单文件上限 4 GiB。中断后重跑相同命令即可续传。更新已有文件时可在 `download` 前加 `-reuse-file old.mp4`，只下载内容不同的分块。支持用 `-download-window 3` 在同一连接上预读。下载校验完整内容且拒绝覆盖已有文件。仅用于可信组内的文件传输。`files-maintain` 支持设置文件正文配额和停服后分两次回收孤立分块。详见[本机试用和传输限制](docs/FILES.md)。
 
 ## 从源码构建
 
@@ -245,6 +247,8 @@ go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 10s ./wire
 | 同一步骤并发、静默掉线、丢回执、丢票号及停止与查询竞争 | `TestConcurrentAgentStep`、`TestInvokeLostReply`、`TestResumeStopDuringCheck` |
 | 回执写入失败时任务回滚、并发封存后重开数据库 | `TestAgentReceiptWriteFailureRollsBackJob`、`TestAgentReceiptRaceAndReopen` |
 | 两连接共 100 份相同 CALL，业务计数只增加一次 | `TestConcurrentConnections` |
+| 两个服务名并发登记，接管后查询与重试仍只有一个任务 | [`TestAliasTakeover`](benchmarks/takeover/takeover_test.go) |
+| 旧副本、回拨、同步中断和受损镜像 | [`TestMirror*`](store/mirror_test.go) |
 | 1 MiB 跨流控窗口传输、条件变更与旧版本回放 | `TestLargeBodyConditionalAndReplay` |
 | 部分上传时提前拒绝，非法流隔离，错误身份与 ALPN 拒绝 | `TestStreamBoundaries`、`TestRejectInvalidHandshake` |
 | 离线停止、封存后迟到、同号异参、权限撤销与租户隔离 | `TestSealAndClientRecovery`、`TestOfflineStopAndReview`、`store.TestAuthorizationAndScopes` |
@@ -265,7 +269,7 @@ Tern/1 采用客户端发起的请求与响应模型。客户端可在同一连�
 
 ### 存储与部署
 
-- 单文件 bbolt 服务，单写入域。不能把多份独立数据库当成共享回执库。数据库和本地日志含明文业务数据，使用操作系统访问控制与加密磁盘保护。备份和恢复须保持资源与回执一致。
+- 普通请求默认使用单个 bbolt 文件和单写入域。小库可启用[同步镜像与人工接管](docs/RECOVERY.md#小库同步镜像与人工接管)，还可按主体设置[回执与封存配额](docs/PUBLIC.md#回执配额和恢复余量)。多个独立数据库不能共用回执。数据库和本地日志含明文业务数据，使用操作系统访问控制与加密磁盘保护。备份和恢复须保持资源与回执一致。
 - 使用持久时间水位拒绝已观察到的时间倒退。提交期限在交给 bbolt 前最后采样，不能限定之后的磁盘同步延迟，也无法检测整个数据库被替换成旧备份。历史完整性未知时应停止写入并对账。
 - 单机演示证书有效期 30 天，局域网配对证书有效期 365 天，CA 私钥不落盘，密钥不随交付包分发。本地恢复严格绑定 UDP 地址、服务名、客户端证书和服务端信任根。迁移或换证后需独立核查身份，程序会拒绝自动跨身份重放。
 - Tern/1 服务的传输限制为 64 条已接纳连接、每连接 32 条双向流、全局 128 个活跃处理器。实时服务每连接最多 12 条双向流。[公网模式](docs/PUBLIC.md)另有按来源和身份的限流。当前仍缺少集群配额、自动证书签发及外部任务调度。Python 测试端限单身份互通验证，不提供生产 SDK。

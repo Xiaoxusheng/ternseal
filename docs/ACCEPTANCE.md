@@ -1,6 +1,6 @@
 # TernSeal 1.0 阶段验收记录
 
-2026-12-30 的结论是可以在受控环境继续试用。协议仍使用 `tern/1-d01`。已有业务接入证据限于隔离测试，尚未接入生产流量。本文区分业务验证、独立实现互通和安全评审。
+截至 2026-12-31，可以在受控环境继续试用。协议仍使用 `tern/1-d01`。已有证据覆盖隔离业务接入和[24 小时只读旁路试验](TRIAL.md#业务旁路试验)，生产写流量尚未切换。本文区分业务验证、独立实现互通和安全评审。
 
 ## 已有项目的任务登记
 
@@ -18,24 +18,53 @@
 | 非法参数、封存后迟到、撤权后查询 | 分别得到 HTTP 400、`SEALED`、`DENIED`。最终 2 条禁用任务、4 份回执、0 次执行 |
 | `CALL` 和 `SEAL` 提交时到期、回拨、时间水位写失败 | 六项测试通过。确认撤销且水位落盘才返回 `EXPIRED`，回拨或写失败返回 `UNAVAILABLE` |
 
-该项目的源码、身份与测试适配器独立保存。公开仓库不含业务项目，以上为匿名实测记录。试点只绑定一个测试身份。上线前仍需验证多用户凭证映射、历史数据迁移、原响应结构、审计、回执回收和撤回试点流量的流程。任务执行端还需独立去重和对账。
+### 两个主体的业务隔离
+
+在独立的临时副本中，把两个合成会话分别绑定到独立测试证书。上述两个 SQLite 驱动均再次通过。相同业务键与内容在两个主体下各登记一条任务。重开同一份客户端日志后，两个主体分别查到原结果，修改参数得到 HTTP 409。分别撤权后返回 HTTP 403，恢复授权后返回 200。
+
+再对完全相同的 Op 做隔离验证。第二个主体首次查询得到 `UNSEEN`，发起 `CALL` 后得到自己的任务。撤权后原连接上的 `CALL`、`CHECK`、`SEAL` 全部返回 `DENIED`，另一主体仍能查原结果。恢复授权后三种请求均回放原 `RESULT`。连同基线用例，每次完整试验最终有 5 条禁用任务、7 份回执、0 次执行。
+
+业务源码与测试适配器独立保存，以上为匿名实测记录。试点未切换生产写流量。上线前仍需核对真实用户映射、历史数据迁移、响应兼容、审计、回执回收和撤回流量的流程。任务执行端还需独立去重和对账。
 
 ## 两套实现与故障证据
 
 - [Python 测试端和 Go CLI](../interop/README.md)使用独立的编解码和存储逻辑，双向调用全部六个方法。两套实现核对 32 个向量，重复并发登记只产生一条任务。Python 服务限单身份，依赖 aioquic 内部测试接口。
 - [跨机和存储试验](TRIAL.md)覆盖 Go 端点间跨机重连、虚拟机提交前后强制关机、临时盘满和两次同步失败。用[库外可信记录](RECOVERY.md)验证一致快照，确认恢复后旧回执、最新版本、封存状态、计数器和时间水位仍在。
 - 2026-12-31 补测了[公网 IPv6 直连](TRIAL.md#公网-ipv6-直连)，服务重启后可查回原有任务，重复登记未产生第二个任务。[两组回环长测](TRIAL.md#连续运行验证)均验证首笔回执到期后服务端返回 `EXPIRED`，客户端仍可离线查到原结果。
-- [草案第 10 节](Tern-1-draft-01.md)的 A07、A11、A16 仍缺跨节点切换或旧副本接管证据。单机恢复不能证明多副本一致。完整异构故障组合、真实硬件掉电、持续高负载及公网长测仍需验证。
+- [单写入端接管](RECOVERY.md#小库同步镜像与人工接管)与[跨主机演练](TRIAL.md#跨主机接管)补充了 A07、A11、A16。仍需独立评审、真实硬件掉电和持续高负载长测。双活写入、分布式共识和自动隔离旧主未在本轮验证。
+
+## 草案第 10 节逐项核对
+
+2026-12-31 按[草案验收条件](Tern-1-draft-01.md)整理。仓库根目录执行 `go test -p 1 -count=1 . ./store ./wire ./benchmarks/takeover` 复测 [Go 回环验收](../draft_acceptance_test.go)、[集成测试](../integration_test.go)、[存储测试](../store/)和[报文向量](../wire/)，再按[互通说明](../interop/README.md)运行 [Python 脚本](../interop/run.py)。下表分别列出覆盖来源。Python 使用独立编码器和 SQLite，部分场景仅覆盖 Go 服务端。
+
+| 编号 | 可复查的测试入口 | 已验证的行为及边界 |
+|---|---|---|
+| A01 | `TestDraftV03AndOverload/A01`、`python_draft` | 两端分别将 V03 逐字节写入流，暂缓 FIN，查询均为 `UNSEEN`。Go 另查 PUT 处理次数为零且资源不存在。发送 FIN 后仅写入一次。逐字节写入不指定 UDP 分包方式 |
+| A02 | `TestDraftV03AndOverload/A02`、`duplicate_calls` | Go 测试占满处理槽，确认 `BUSY` 后查不到回执。释放后两条连接并发发送相同 CALL 共 100 次，最终回执均指向任务 1，无任务 2 |
+| A03 | `TestDraftA03LostPut` | 提交后截住响应并断开客户端。重连更新资源，再重发原 PUT，返回原版本，当前值与新版本不变 |
+| A04 | `python_client` | 保留 Op 分别改路径、正文或仅增加 JSON 尾部空格，均返回 `CONFLICT`，没有第二条任务 |
+| A05 | `duplicate_calls`、`python_client`、`TestSeal` | 先查空，CALL 先提交则 SEAL 取得原结果，SEAL 先提交则迟到 CALL 得到 `SEALED`。存储层另测 PUT 与 SEAL 竞争 |
+| A06 | `TestDraftA06StaleBeforePolicy`、`python_draft`、`python_client` | 对受保护路径写入且版本不匹配，优先返回 `STALE`。创建匹配版本后，两端均拒绝新 Op，旧 Op 重发与查询仍为 `STALE` |
+| A07 | `TestProcessExit`、`TestMirrorTakeover`、`TestAliasTakeover` | 在提交前、本地暂存后、镜像确认后强退。接管只读取权威镜像，任务和回执同时缺失或同时存在。跨机另测提交前和确认后 |
+| A08 | `TestAdmissionAndRetention`、`admission_windows` | 两端分别注入时间，核对提前 30 秒、首次受理 5 分钟、保留 24 小时的边界和边界前 1 ms。Go 另查清理及重启后的旧号拒绝 |
+| A09 | `TestWindowCheckedAfterWaitingForWriter`、`TestExpiryAtCommit`、`TestGroupCommitWindow`、`clock_boundaries` | 等待写锁跨期后不能首次执行，提交前到期须撤销，覆盖 Go 合批写入及 Python 事务提交检查 |
+| A10 | `TestAuthorizationAndScopes`、`TestReauthorizeAfterLock` | 撤权后重发、查询和封存均返回 `DENIED`。另查租户和主体隔离、等待写锁后的重新鉴权 |
+| A11 | `TestMirrorRejectsStaleOrIncomplete`、`TestMirrorPublishFailure`、`TestMirrorPublishedClockAcrossReopen`、`TestRestoreSnapshot` | 新旧历史不符或备份损坏时拒绝启动。在线发布失败或时间回拨时返回 `UNAVAILABLE`。依赖独占且不可回滚的镜像卷 |
+| A12 | `TestLargeBodyConditionalAndReplay`、`TestStreamBoundaries`、`python_client` | 初始流窗口 64 KiB，完整上传并读回 1 MiB。只发送超限头，未发送正文或 FIN 时已收到完整 `TOO_LARGE` 和响应 FIN |
+| A13 | `python_client`、`TestVersionsAndRefusals` | 使用同一版本并发条件 PUT，只有一笔成功。删除再建使用新版本，旧版本写入被拒 |
+| A14 | `TestRejectInvalidHandshake`、`TestDraftA14WrongClientCA`、`TestDraftA14RejectEarlyData` | 错误 SNI、ALPN，缺少证书或同名证书由其他 CA 签发均被拒绝。测试监听器签发临时票据，确认实际发出带流数据的 0-RTT 并被 Go 服务拒绝，未登记任务 |
+| A15 | `TestStreamBoundaries`、`python_client` | 同一连接并发发送非法路径和正常读取请求。前者返回 `MALFORMED`，后者仍取得完整内容 |
+| A16 | `TestAliasTakeover`、`TestJournalIsolation` | 不同 SNI 和端口共用同一写入域，并发提交同一 CALL。接管后原回执逐字节一致，原号重放仍无任务 2。另验证日志误用时不跨信任域发包 |
 
 ## 内部安全复核
 
-本次由另一个 AI 代理独立阅读 Go 源码并复核新增实现，结合自动化测试和模块级扫描。尚未取得外部独立安全评审意见。
+本次复核结合 Go 源码审阅、自动化测试和模块级扫描。尚未取得外部独立安全评审意见。
 
 | 范围 | 检查结果与限制 |
 |---|---|
-| [传输](../transport.go)和[局域网配对](../internal/lanpki/lanpki.go) | Go 端限制 TLS 1.3、SNI、ALPN 和双向证书，禁用 0-RTT 与会话恢复。局域网配对固定对端证书。尚无线上证书轮换流程 |
+| [传输](../transport.go)和[局域网配对](../internal/lanpki/lanpki.go) | Go 端限制 TLS 1.3、SNI、ALPN 和双向证书，禁用 0-RTT 与会话恢复。局域网配对固定对端证书。公网提供[手动换证与撤销流程](PUBLIC.md#授权换证和撤销)，证书续期和分发仍由部署方负责 |
 | [访问控制](../store/store.go)和[提交](../store/group.go) | 未配置授权则拒绝，进入事务后重新鉴权。CLI 仅为配对身份提供演示租户，不能直接承接多租户授权 |
-| [报文](../wire/codec.go)和资源 | 元数据限 4 KiB，正文限 1 MiB，完整请求须等正常 FIN。Go 端限 64 条已接纳连接、每连接 32 条双向流和 128 个活跃处理器。需另配租户与磁盘配额 |
+| [报文](../wire/codec.go)和资源 | 元数据限 4 KiB，正文限 1 MiB，完整请求须等正常 FIN。Go 端限 64 条已接纳连接、每连接 32 条双向流和 128 个活跃处理器。可配置主体回执配额和恢复余量，仍须另配文件系统硬配额 |
 | [客户端日志](../journal.go)和[服务端备份](../store/snapshot.go) | 文件含明文业务数据。须限制权限并保护备份与日志。数据库和外部记录一起被回滚时无法自行判别历史缺口 |
 
 复核发现 Python 对已知报文码方向错误的判定顺序有偏差，另发现两套 SQLite 测试适配器在事务跨期时需要保留已观察到的时间。已修正报文判定，用保存点回滚业务，增加到期、回拨和水位写失败测试，并复核修正。水位写入失败后，进程内保护不能跨重启延续，恢复前要再确认时钟和历史。
@@ -56,3 +85,11 @@ govulncheck -scan module ./...
 本次使用 `govulncheck v1.9.0`，扫描时数据库更新时间为 2026-12-16 21:59 UTC。Go 1.27.2 的模块扫描报告 8 条标准库公告，未判定各调用路径的可达性。两个模块的建议工具链均更新为 Go 1.27.5，最低版本保持 1.27.2。用 1.27.5 重扫，两个模块均未报告已知问题。参见 [Go 发布记录](https://go.dev/doc/devel/release#go1.27.0)。
 
 建议用 `go version` 确认实际工具链。上述检查不涵盖 Python 依赖、操作系统或外部服务。外部评审仍需覆盖身份隔离、授权撤销、资源耗尽、灾难恢复及多节点历史一致性。
+
+## 兼容与回退
+
+2026-12-31 核对 [IANA 的 ALPN 登记表](https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids)，未查到 `tern/1-d01` 和 `tern-live/1-d01` 的登记项。两者仅用于双方事先约定的试验，未申请公共分配。登记流程需要专家评审，不能据此假定标识已保留或不存在私下使用。稳定发布前须重新核对登记表，提供公开规范、准确的字节标识、用途与兼容边界并完成登记。
+
+1. 草案的固定头、方法、返回码、字段语义、摘要和时间窗保持不变。需要改变这些语义时使用新的协商标识，保留旧入口直到未决请求完成对账。禁止在握手失败时把同一写入转换为其他协议重新发起。
+2. 灰度按主体固定入口。先验证历史回执、业务计数和撤权，再扩大流量。出现重复登记、回执冲突或历史不完整时停止新写，保留两端原始日志和独立备份。切回原系统前逐条核对未决操作，防止两套入口同时写。
+3. 已启用镜像的库不得交给不识别镜像标记的旧程序。文件配额、回收标记和主体限额也不能依靠旧版本执行。回退需要能读取现有状态且保留安全检查的程序，若只剩旧备份，须先确认后续所有提交的去向。

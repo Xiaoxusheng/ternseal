@@ -48,6 +48,7 @@ def vectors():
             result = "INVALID_RESPONSE" if req else w.NAMES[exc.code]
         check(result == case["expect"], f"{key}: unexpected {result}")
     print(f"Python vectors PASS ({len(cases)})")
+    return w.decode(raw["V03"])
 
 
 def direction_cases():
@@ -116,6 +117,40 @@ def clock_boundaries(root):
     print("Python boundary checks PASS (clock rollback, expiration and failed clock update)")
 
 
+def admission_windows(root):
+    """由服务器采样时间驱动，不对测试机器时钟做任何修改。"""
+    db = TestStore(root, filename="admission.sqlite3")
+    call = w.write(w.CALL, b"/jobs", b"{}", fmt=3)
+    created = int.from_bytes(call.fields[w.OP][:8], "big")
+
+    def attempt(offset, req, expected):
+        db.clock = lambda: created + offset
+        reply = w.decode(db.execute(req), response=True)
+        check(reply.code == expected, f"at {offset}: got {w.NAMES[reply.code]}")
+        return reply
+
+    def fresh(n):
+        op = call.fields[w.OP][:8] + n.to_bytes(16, "big")
+        return w.Message(call.code, {**call.fields, w.OP: op}, call.body)
+
+    with closing(db.db):
+        for req in (call, call.reference(w.CHECK), call.reference(w.SEAL)):
+            attempt(-30_001, req, w.EARLY)
+        attempt(-30_000, call.reference(w.CHECK), w.UNSEEN)
+        result = attempt(-30_000, call, w.RESULT)
+        attempt(299_999, fresh(1), w.RESULT)
+        late = fresh(2)
+        attempt(300_000, late, w.EXPIRED)
+        attempt(300_000, late.reference(w.CHECK), w.UNSEEN)
+        attempt(300_000, late.reference(w.SEAL), w.SEALED)
+        attempt(86_399_999, late, w.SEALED)
+        check(attempt(86_399_999, call.reference(w.CHECK), w.RESULT) == result, "changed receipt")
+        for req in (call, call.reference(w.CHECK), late.reference(w.SEAL)):
+            attempt(86_400_000, req, w.EXPIRED)
+        check(db.db.execute("SELECT jobs FROM state").fetchone() == (2,), "wrong admission count")
+    print("Python admission checks PASS (all three time boundaries)")
+
+
 async def command(*args, cwd):
     proc = await asyncio.to_thread(subprocess.run, args, cwd=cwd, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, timeout=120, check=True)
@@ -162,6 +197,7 @@ async def duplicate_calls(left, right, job):
 
 async def python_client(root, port):
     cfg = configuration(root, "client")
+    cfg.max_stream_data = 64 << 10
     path = b"/check"
     resource = w.Message(w.READ, {w.TARGET: path})
     first = w.write(w.PUT, path, b"hello", match=w.ZERO)
@@ -177,11 +213,27 @@ async def python_client(root, port):
         initial = await exchange(client, first, w.STORED, check_before_fin=True)
         await exchange(client, w.write(w.PUT, path, b"late", match=w.ZERO), w.STALE)
         version = initial.fields[w.VERSION]
-        data = bytes(range(256)) * 256
+        # 先只送入一个超限头，不传正文和 FIN，必须收到完整错误响应。
+        async with asyncio.timeout(8):
+            reader, writer = await client.create_stream()
+            writer.write(w.HEADER.pack(b"TN", 1, 0, w.PUT, 0, (1 << 20) + 1))
+            reply = await reader.readexactly(w.HEADER.size)
+            check(reply == w.Message(w.TOO_LARGE, {}).encode(), "wrong early rejection")
+            check(await reader.read(1) == b"", "missing early rejection FIN")
+            writer.close()
+        data = bytes(range(256)) * 4096
         updated = await exchange(client, w.write(w.PUT, path, data, 1, version), w.STORED)
         check(updated.fields[w.VERSION] != version, "version reuse")
+        # /jobs/1 禁止直接写入。先用与缺失资源不匹配的版本，之后通过 CALL 创建该资源。
+        blocked = w.write(w.PUT, b"/jobs/1", b"blocked", match=version)
+        await exchange(client, blocked, w.STALE)
         async with connect(HOST, port, configuration=cfg) as other:
             saved = await duplicate_calls(client, other, job)
+        await exchange(client, blocked, w.STALE)
+        await exchange(client, blocked.reference(w.CHECK), w.STALE, blocked)
+        await exchange(client, w.write(w.PUT, b"/jobs/1", b"blocked"), w.REJECTED)
+        record = await exchange(client, w.Message(w.READ, {w.TARGET: b"/jobs/1"}), w.VALUE)
+        check(record.body == job.body, "rejected PUT changed the job")
     async with connect(HOST, port, configuration=cfg) as client:
         job = w.decode((root / "original.bin").read_bytes())
         historical = await exchange(client, first.reference(w.CHECK), w.STORED, first)
@@ -214,8 +266,46 @@ async def python_client(root, port):
         rebuilt = await exchange(client, w.write(w.PUT, path, b"again", match=w.ZERO), w.STORED)
         check(latest != rebuilt.fields[w.VERSION], "reused deleted version")
         await exchange(client, w.write(w.PUT, path, b"stale", match=latest), w.STALE)
-    print("Python client -> Go server PASS (6 methods, 64 KiB, 100 duplicate CALLs on 2 connections, "
-          "FIN, replay, conflict, seal, conditional PUT, stream isolation)")
+    print("Python client -> Go server PASS (6 methods, 1 MiB, early rejection, 100 duplicate CALLs on 2 connections, "
+          "FIN, replay, conflict, seal, condition priority, conditional PUT, stream isolation)")
+
+
+async def python_draft(root, vector):
+    # 在独立的回环服务上固定存储时钟，V03 不受运行日期影响，TLS 仍按实际时间校验。
+    timestamp = vector.fields[w.OP][:8]
+    db = TestStore(root, filename="draft.sqlite3", clock=lambda: int.from_bytes(timestamp, "big"))
+
+    def at_vector_time(*args, **kwargs):
+        req = w.write(*args, **kwargs)
+        op = timestamp + req.fields[w.OP][8:]
+        return w.Message(req.code, {**req.fields, w.OP: op}, req.body)
+
+    with closing(db.db):
+        server = await serve(HOST, 0, configuration=configuration(root, "server"),
+                             create_protocol=partial(ServerProtocol, db=db))
+        try:
+            port = server._transport.get_extra_info("sockname")[1]
+            async with connect(HOST, port, configuration=configuration(root, "client")) as client:
+                stored = await exchange(client, vector, w.STORED, check_before_fin=True)
+                latest = await exchange(client, w.Message(w.READ, {w.TARGET: b"/a"}), w.VALUE)
+                check(db.methods[w.PUT] == 1 and latest.body == vector.body
+                      and latest.fields[w.VERSION] == stored.fields[w.VERSION], "V03 commit")
+
+                # 仅测试库可预测下一版序号。新 Op 命中业务拒绝，原 Op 应始终回放条件失败。
+                path = b"/jobs/1"
+                version = (2).to_bytes(16, "big")
+                blocked = at_vector_time(w.PUT, path, b"blocked", match=version)
+                await exchange(client, blocked, w.STALE)
+                job = at_vector_time(w.CALL, b"/jobs", b"{}", fmt=3)
+                await exchange(client, job, w.RESULT)
+                await exchange(client, at_vector_time(w.PUT, path, b"blocked", match=version), w.REJECTED)
+                await exchange(client, blocked, w.STALE)
+                await exchange(client, blocked.reference(w.CHECK), w.STALE, blocked)
+                record = await exchange(client, w.Message(w.READ, {w.TARGET: path}), w.VALUE)
+                check(record.fields[w.VERSION] == version and record.body == job.body, "job changed")
+        finally:
+            server.close()
+    print("Python loopback PASS (V03 delayed FIN, stale receipt after version match)")
 
 
 async def go_server(root, binary):
@@ -313,7 +403,7 @@ async def main():
     parser.add_argument("--bin", type=Path, help="existing Go CLI; defaults to a temporary build")
     args = parser.parse_args()
     check(aioquic.__version__ == "1.10.0", "use the version in interop/requirements.txt")
-    vectors()
+    vector = vectors()
     with TemporaryDirectory(prefix="tern-interop-") as work:
         root = Path(work).resolve()
         if args.bin:
@@ -324,6 +414,8 @@ async def main():
                           binary, "./cmd/tern", cwd=ROOT)
         await command(binary, "-dir", root, "init", cwd=root)
         clock_boundaries(root)
+        admission_windows(root)
+        await python_draft(root, vector)
         await go_server(root, binary)
         await python_server(root, binary)
 
