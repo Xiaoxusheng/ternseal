@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>TernSeal · 实时通信</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg aria-hidden="true" viewBox="0 0 40 40" fill="none">
+      <path fill="currentColor" d="M1 7 18 14 38 5 24 22 17 36 16 23Z"/>
+      <path fill="var(--paper)" d="M5 10 18 17 33 9 18 21Z"/>
+    </svg>
+    TernSeal
+  </div>
+  <span id="state" role="status">未连接</span>
+</header>
+<main>
+  <h1>实时通信</h1>
+  <form id="join" method="post" autocomplete="off">
+    <label>网关令牌
+      <input id="token" type="password" required minlength="32" maxlength="256" placeholder="输入访问令牌" autocomplete="off" spellcheck="false">
+    </label>
+    <label>消息主题
+      <input id="topic" value="room" required maxlength="96" spellcheck="false">
+    </label>
+    <button id="connect">连接</button>
+    <button id="leave" class="secondary" type="button" hidden>断开</button>
+  </form>
+  <p id="notice" role="alert" hidden></p>
+  <section class="panes">
+    <article class="chat">
+      <div class="label"><h2>消息</h2><small id="position">尚未订阅</small></div>
+      <div id="history" role="log" aria-label="主题消息" tabindex="0">
+        <p class="empty">连接后，最近保留的消息会显示在这里。</p>
+      </div>
+      <form id="send" method="post">
+        <input id="message" required maxlength="16384" placeholder="写一条消息" aria-label="消息内容" disabled autocomplete="off">
+        <button disabled>发送</button>
+      </form>
+      <p id="sendStatus" role="status" hidden></p>
+    </article>
+    <article>
+      <div class="label"><h2>直播</h2><small id="videoState" role="status">未加入</small></div>
+      <div class="screen">
+        <video id="player" muted playsinline controls hidden></video>
+        <svg aria-hidden="true" viewBox="0 0 80 80" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="40" cy="40" r="28"/><path d="m34 29 17 11-17 11Z"/>
+        </svg>
+      </div>
+      <form id="watch" method="post">
+        <label>频道<input id="channel" value="camera" required maxlength="96" spellcheck="false"></label>
+        <label>视频格式<select id="format"><option value="mp4">fMP4 · H.264</option><option value="webm">WebM · VP8</option></select></label>
+        <button id="play" disabled>观看</button>
+        <button id="stop" class="secondary" type="button" hidden>停止</button>
+      </form>
+      <p id="videoNotice" role="status">先加入频道，等显示“等待推流”后再启动视频源。</p>
+    </article>
+  </section>
+</main>
+<footer>同一网关的访问者共享后端身份。令牌仅供当前页面使用。</footer>
+</body>
+</html>

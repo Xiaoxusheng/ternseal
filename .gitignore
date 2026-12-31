@@ -1,5 +1,12 @@
 .tern/
 .live-demo/
+.demo/
+*.token
+active-server
+active-client
+revoked/
+credentials/
+.change-*
 lan-role
 ternseal
 *.pem

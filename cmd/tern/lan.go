@@ -87,7 +87,10 @@ func showIdentity(dir, role string) error {
 	if role == "" {
 		return errors.New("no LAN identity here")
 	}
-	path := filepath.Join(dir, role+".crt")
+	path, err := lanpki.ActivePath(dir, role)
+	if err != nil {
+		return err
+	}
 	fp, err := lanpki.Fingerprint(path)
 	if err != nil {
 		return err
@@ -111,11 +114,14 @@ func manageClients(o options, cmd string, args []string) error {
 		slices.SortFunc(clients[1:], func(a, b lanpki.Grant) int {
 			return strings.Compare(a.Fingerprint, b.Fingerprint)
 		})
-		fmt.Println("Configured for the next server start:")
+		fmt.Println("Configured clients:")
 		for _, g := range clients {
 			kind := "additional"
 			if g.Primary {
 				kind = "primary"
+			}
+			if g.Mode == "" {
+				g.Mode = "revoked"
 			}
 			fmt.Println(kind, g.Mode, g.Fingerprint)
 		}
@@ -133,6 +139,6 @@ func manageClients(o options, cmd string, args []string) error {
 	default:
 		return errors.New(usage)
 	}
-	fmt.Println("Restart the server to apply changes. Running connections and permissions are unchanged.")
+	fmt.Println("Public listeners reload grants automatically. Restart other listeners to apply changes.")
 	return nil
 }

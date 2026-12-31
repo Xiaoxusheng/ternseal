@@ -26,17 +26,31 @@ func listenLive(o options) (*live.Server, *live.History, error) {
 	}
 	// 绑定实际用于握手的证书，避免换身份后静默重用旧消息。
 	service := fmt.Sprintf("ternseal-live-%x", sha256.Sum256(cfg.Certificates[0].Certificate[0]))
-	history, err := live.OpenHistory(filepath.Join(o.dir, "live.db"), service, 0)
+	if o.role == "server" {
+		// 存储域继续绑定最初的公开证书，换证不更换消息历史。
+		anchor, e := lanpki.Fingerprint(filepath.Join(o.dir, "server.crt"))
+		if e != nil {
+			return nil, nil, e
+		}
+		service = "ternseal-live-" + anchor
+	}
+	history, err := live.OpenHistoryWithLimit(filepath.Join(o.dir, "live.db"), service, 0, o.maxBytes())
 	if err != nil {
 		return nil, nil, err
 	}
-	s, err := live.Listen(o.addr, host, cfg, history, func(peer *x509.Certificate, _ string, action live.Action) bool {
+	allow := func(peer *x509.Certificate, _ string, action live.Action) bool {
 		if o.role == "server" {
 			mode := clients.Access(clients.Principal(peer))
 			return mode == lanpki.ReadWrite || mode == lanpki.ReadOnly && (action == live.Subscribe || action == live.Watch)
 		}
 		return len(peer.DNSNames) == 1 && peer.DNSNames[0] == localpki.ClientName
-	})
+	}
+	var s *live.Server
+	if reg, ok := clients.(*lanpki.Registry); ok {
+		s, err = live.ListenPublic(o.addr, host, cfg, history, allow, o.policy(reg))
+	} else {
+		s, err = live.Listen(o.addr, host, cfg, history, allow)
+	}
 	if err != nil {
 		return nil, nil, errors.Join(err, history.Close())
 	}
@@ -82,6 +96,9 @@ func runLive(ctx context.Context, o options, cmd string, args []string) error {
 		if len(args) != 1 {
 			return errors.New(usage)
 		}
+	}
+	if o.reconnect {
+		return followLive(ctx, o, cmd, args[0], after, os.Stdin, os.Stdout, os.Stderr)
 	}
 	cfg, err := clientTLS(o)
 	if err != nil {
@@ -164,16 +181,20 @@ func printLive(sub *live.Subscription, out io.Writer) (live.Cursor, error) {
 	if err != nil {
 		return live.Cursor{}, err
 	}
+	if err := writeLiveEvent(ev, out); err != nil {
+		return live.Cursor{}, err
+	}
+	return ev.Cursor, sub.Ack()
+}
+
+func writeLiveEvent(ev live.Event, out io.Writer) error {
 	line := map[string]string{"cursor": ev.Cursor.String()}
 	if utf8.Valid(ev.Data) {
 		line["text"] = string(ev.Data)
 	} else {
 		line["base64"] = base64.StdEncoding.EncodeToString(ev.Data)
 	}
-	if err := json.NewEncoder(out).Encode(line); err != nil {
-		return live.Cursor{}, err
-	}
-	return ev.Cursor, sub.Ack()
+	return json.NewEncoder(out).Encode(line)
 }
 
 type chatResult struct {

@@ -1,4 +1,4 @@
-// Command tern runs TernSeal, the Tern/1 loopback and paired LAN CLI.
+// Command tern runs TernSeal, the TernSeal command-line client and server.
 package main
 
 import (
@@ -29,16 +29,24 @@ import (
 const usage = `ternseal [options] command [args]
   demo                   run a temporary QUIC server and client (default)
   init                   initialize a loopback-only demo
-  init-server            create the LAN server identity and database
-  init-client            create the LAN client identity
+  init-server            create the server identity and database
+  init-client            create a client identity
   fingerprint            show this machine's public certificate and fingerprint
   pair PEER.crt SHA256   trust the other machine after checking its fingerprint
   pair-client ACCESS PEER.crt SHA256
-                         add a shared LAN client (read-only or read-write)
-  unpair-client SHA256   remove an additional LAN client
-  clients                list LAN clients configured for the next server start
+                         add a shared client (read-only or read-write)
+  unpair-client SHA256   remove an additional client
+  clients                list configured client grants and revocations
   serve                  listen on the specified local UDP address
   serve-files            serve a dedicated file namespace on this address
+  new-cert               stage a fresh local certificate and key
+  activate-cert FP       activate a staged identity by fingerprint
+  replace-peer OLD CERT FP
+                         replace the paired peer after checking both fingerprints
+  revoke-client FP       permanently refuse a client certificate
+  gateway [options]      serve the browser gateway (see gateway -help)
+  stream-adaptive NAME   encode stdin as a multi-rate broadcast with FFmpeg
+  watch-adaptive NAME    play a multi-rate broadcast to stdout
   serve-live             serve messages and live byte streams on this address
   publish TOPIC TEXT     publish one message and print its cursor
   subscribe TOPIC [CURSOR]
@@ -63,18 +71,28 @@ const usage = `ternseal [options] command [args]
 Options must precede the command.`
 
 type options struct {
+	bindIP                                string
+	allowCIDR                             string
 	dir, addr, match, format, input, role string
-	groupCommit, files                    bool
+	groupCommit, files, public, reconnect bool
+	checkpoint                            string
+	maxDB                                 int64
 }
 
 func main() {
 	var o options
 	flag.StringVar(&o.dir, "dir", ".tern", "private state directory for one identity")
-	flag.StringVar(&o.addr, "addr", "127.0.0.1:7443", "loopback or paired private LAN IP:port")
+	flag.StringVar(&o.addr, "addr", "127.0.0.1:7443", "IP:port, or DNS:port for -public clients")
 	flag.StringVar(&o.match, "match", "", "expected version in hex, or new for create-only PUT")
 	flag.StringVar(&o.format, "format", "", "text, json, bytes (default text for PUT, json for CALL)")
 	flag.StringVar(&o.input, "file", "", "read body from file instead of DATA")
 	flag.BoolVar(&o.groupCommit, "group-commit", false, "serve: commit queued operations in one synchronous transaction")
+	flag.StringVar(&o.bindIP, "bind-ip", "", "local UDP source IP for a public client")
+	flag.StringVar(&o.allowCIDR, "allow-cidr", "", "optional public QUIC client source prefix")
+	flag.BoolVar(&o.public, "public", false, "opt in to Internet endpoints with a paired identity")
+	flag.BoolVar(&o.reconnect, "reconnect", false, "reconnect subscribe, chat or watch after transport loss")
+	flag.StringVar(&o.checkpoint, "checkpoint", "", "local name for durable -reconnect subscribe progress")
+	flag.Int64Var(&o.maxDB, "max-db-mib", 0, "public server database high-water mark in MiB (default 1024)")
 	flag.Usage = func() { fmt.Fprintln(os.Stderr, usage); flag.PrintDefaults() }
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -105,10 +123,17 @@ func run(ctx context.Context, o options, args []string) error {
 		return err
 	}
 	o.role = role
-	if err = validateEndpoint(o.addr, role); err != nil {
+	if err = validateOptions(o, cmd, args); err != nil {
 		return err
 	}
+	ctx = clientContext(ctx, o)
 	switch cmd {
+	case "new-cert", "activate-cert", "replace-peer", "revoke-client":
+		return manageIdentity(o, cmd, args)
+	case "gateway":
+		return runGateway(ctx, o, args)
+	case "stream-adaptive", "watch-adaptive":
+		return runAdaptive(ctx, o, cmd, args)
 	case "serve-live", "publish", "subscribe", "chat", "stream", "watch":
 		return runLive(ctx, o, cmd, args)
 	case "pair-client", "unpair-client", "clients":
@@ -366,7 +391,15 @@ func dial(ctx context.Context, o options) (*tern.Client, error) {
 	return tern.Dial(ctx, o.addr, cfg)
 }
 
-func openStore(dir, role string, groupCommit bool, clients lanpki.Clients) (*store.Store, error) {
+type memberAccess interface {
+	Principal(*x509.Certificate) string
+	Access(string) string
+}
+
+func openStore(dir, role string, groupCommit bool, clients memberAccess) (*store.Store, error) {
+	return openLimitedStore(dir, role, groupCommit, clients, 0)
+}
+func openLimitedStore(dir, role string, groupCommit bool, clients memberAccess, limit int64) (*store.Store, error) {
 	service := "local-tern-demo"
 	if role == "server" {
 		fp, err := lanpki.Fingerprint(filepath.Join(dir, "server.crt"))
@@ -377,6 +410,7 @@ func openStore(dir, role string, groupCommit bool, clients lanpki.Clients) (*sto
 	}
 	return store.Open(filepath.Join(dir, "server.db"), store.Options{
 		Service:     service,
+		MaxDBBytes:  limit,
 		GroupCommit: groupCommit,
 		Authorize: func(id store.Identity, req wire.Message) bool {
 			if role != "server" {
@@ -404,7 +438,15 @@ func initialize(dir string) error {
 	return db.Close()
 }
 
-func serverTLS(o options) (*tls.Config, string, lanpki.Clients, error) {
+func serverTLS(o options) (*tls.Config, string, memberAccess, error) {
+	if o.public {
+		if o.role != "server" {
+			return nil, "", nil, errors.New("public server identity required")
+		}
+		reg := lanpki.NewRegistry(o.dir)
+		cfg, err := reg.TLS()
+		return cfg, lanpki.Host, reg, err
+	}
 	if o.role == "server" {
 		cfg, clients, err := lanpki.ServerWithClients(o.dir)
 		return cfg, lanpki.Host, clients, err
@@ -421,7 +463,7 @@ func listen(o options) (*tern.Server, *store.Store, error) {
 	if _, err = os.Stat(filepath.Join(o.dir, "server.db")); err != nil {
 		return nil, nil, err
 	}
-	db, err := openStore(o.dir, o.role, o.groupCommit, clients)
+	db, err := openLimitedStore(o.dir, o.role, o.groupCommit, clients, o.maxBytes())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -433,7 +475,7 @@ func listen(o options) (*tern.Server, *store.Store, error) {
 	if o.files {
 		tenant = "files-" + tenant
 	}
-	s, err := tern.Listen(o.addr, host, cfg, func(ctx context.Context, peer *x509.Certificate, req wire.Message) wire.Message {
+	handler := func(ctx context.Context, peer *x509.Certificate, req wire.Message) wire.Message {
 		principal := localpki.ClientName
 		if o.role == "server" {
 			principal = clients.Principal(peer)
@@ -448,7 +490,13 @@ func listen(o options) (*tern.Server, *store.Store, error) {
 			return filetransfer.Handle(req, func(m wire.Message) wire.Message { return db.Handle(id, m) })
 		}
 		return db.Handle(id, req)
-	})
+	}
+	var s *tern.Server
+	if reg, ok := clients.(*lanpki.Registry); ok {
+		s, err = tern.ListenPublic(o.addr, host, cfg, handler, o.policy(reg))
+	} else {
+		s, err = tern.Listen(o.addr, host, cfg, handler)
+	}
 	if err != nil {
 		db.Close()
 		return nil, nil, err
