@@ -37,6 +37,41 @@
 - 在 NAT 后面部署时，监听本机实际拥有的地址。程序不会创建路由、自动打洞或修改防火墙。仅 TCP 可达不能证明 UDP 能通。先用本机回环地址和配对身份验证，再检查两端 UDP 路由、监听地址、端口、源网段和网络策略。
 - 省略 `-allow-cidr` 时允许任意可通过来源验证的地址尝试握手，仍强制双向证书验证。该选项只检查 QUIC 建连时的来源，不能替代网络边界策略。没有实施公网抗流量攻击的可用性保证。
 
+## 验证公网 IPv6 直连
+
+先确认两个地址分别属于服务端和客户端。下面只允许一台客户端，客户端用 `-bind-ip` 固定同一个来源。将所有示例地址换为实际值。服务端的监听地址、主机防火墙、上游网络策略和客户端目标必须使用同一 UDP 端口。可先用 `ss -uln` 检查端口是否空闲。
+
+Linux 服务端使用 firewalld 时，先运行 `firewall-cmd --get-active-zones` 核实入站网卡对应的区域。以下示例适用于已获准临时放行的专用测试端口。以普通用户在服务端配对目录运行，只有管理防火墙时使用 `sudo`。已有同一条规则时示例会退出，请直接使用已有权限启动服务。不要与其他管理员同时修改这条规则。
+
+```sh
+(
+  set -eu
+  zone=public
+  rule='rule family="ipv6" source address="2001:db8:1::10/128" destination address="2001:db8::20/128" port port="7444" protocol="udp" accept'
+  fw() { sudo firewall-cmd --zone="$zone" "$@"; }
+  if fw --query-rich-rule="$rule"; then
+    echo "Rule already exists, leaving it unchanged." >&2
+    exit 1
+  else
+    [ "$?" -eq 1 ] || exit 1
+  fi
+  fw --add-rich-rule="$rule" --timeout=210
+  trap 'fw --remove-rich-rule="$rule"' EXIT
+  ./ternseal -public -addr '[2001:db8::20]:7444' -allow-cidr 2001:db8:1::10/128 serve-live
+)
+```
+
+在客户端配对目录先执行订阅命令，出现 `READY` 后在另一个终端发布。确认接收的正文和游标与发布结果匹配。
+
+```sh
+./ternseal -public -addr '[2001:db8::20]:7444' -bind-ip 2001:db8:1::10 -reconnect subscribe notices
+./ternseal -public -addr '[2001:db8::20]:7444' -bind-ip 2001:db8:1::10 publish notices hello
+```
+
+测试结束后按 Ctrl+C 停止服务。上面的脚本在退出时请求删除本次添加的规则。[firewalld 的超时选项](https://firewalld.org/documentation/man-pages/firewall-cmd.html)让这条运行时规则在 210 秒后自动失效。超时仅影响防火墙规则，服务进程仍需停止。用 `firewall-cmd --zone=public --list-rich-rules` 和 `ss -uln` 复核规则和监听器，区域名称应与实际配置一致。
+
+如果客户端超时，先核对所选源地址和入站网卡。观察同一端口的入站计数和返回流量，再检查 `-allow-cidr`、双向证书与两端服务模式。只验证 SSH 登录或另一个随机 UDP 端口无法确认此端口可用。参见[真实链路测试记录](TRIAL.md#公网-ipv6-直连)。
+
 ## 选择服务
 
 | 模式 | 服务端 | 客户端 |
