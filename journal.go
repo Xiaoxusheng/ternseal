@@ -247,6 +247,22 @@ func (j *Journal) Seal(ctx context.Context, c *Client, id string) (wire.Message,
 }
 
 func (j *Journal) attempt(ctx context.Context, c *Client, id string, action wire.Code, automatic bool) (wire.Message, error) {
+	if c.cluster != nil && action == 0 {
+		// 失联或无法确认提交时回到日志恢复流程。CHECK 后须重新读取本地停止决定。
+		ctx, cancel := context.WithTimeout(ctx, maxDuration)
+		defer cancel()
+		var uncertain bool
+		send := func(ctx context.Context, req wire.Message) (wire.Message, error) {
+			m, err := c.cluster.once(ctx, req)
+			uncertain = err != nil || m.Code == wire.Unavailable
+			return m, err
+		}
+		res, err := j.attemptVia(ctx, c.scope, send, id, action, automatic)
+		if uncertain && !automatic && ctx.Err() == nil && !c.cluster.terminal(err) {
+			return j.recover(ctx, c, id, false)
+		}
+		return res, err
+	}
 	return j.attemptVia(ctx, c.scope, c.RoundTrip, id, action, automatic)
 }
 

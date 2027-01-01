@@ -15,12 +15,13 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// Client 在一个 QUIC 连接上并发发起请求。仅 Journal.Invoke 和 Resume 可临时重连。
+// Client 复用 QUIC 连接并发发起请求。DialCluster 建立的客户端支持自动切换。
 type Client struct {
-	conn  *quic.Conn
-	scope [32]byte
-	addr  string
-	cfg   *tls.Config
+	cluster *clusterClient
+	conn    *quic.Conn
+	scope   [32]byte
+	addr    string
+	cfg     *tls.Config
 }
 
 // Dial 要求 cfg.ServerName 是预配置的 DNS 名，addr 是实际 UDP 地址。
@@ -42,24 +43,38 @@ func Dial(ctx context.Context, addr string, cfg *tls.Config) (*Client, error) {
 		return nil, errors.New("tern: no verified handshake")
 	}
 	// 保守绑定本地主体、服务地址和签发根。跨地址或换身份不能自动重放。
-	chain := state.TLS.VerifiedChains[0]
-	fp := sha256.New()
-	for _, part := range [][]byte{[]byte(ALPN), []byte(addr), []byte(tc.ServerName), tc.Certificates[0].Certificate[0], chain[len(chain)-1].Raw} {
-		fp.Write(binary.BigEndian.AppendUint64(nil, uint64(len(part))))
-		fp.Write(part)
-	}
 	c := &Client{conn: conn, addr: addr, cfg: cfg.Clone()}
-	copy(c.scope[:], fp.Sum(nil))
+	c.scope = c.identityScope(addr)
 	return c, nil
 }
 
-func (c *Client) Close() error { return c.conn.CloseWithError(0, "") }
+func (c *Client) identityScope(target string) [32]byte {
+	chain := c.conn.ConnectionState().TLS.VerifiedChains[0]
+	tc := c.cfg
+	fp := sha256.New()
+	for _, part := range [][]byte{[]byte(ALPN), []byte(target), []byte(tc.ServerName), tc.Certificates[0].Certificate[0], chain[len(chain)-1].Raw} {
+		fp.Write(binary.BigEndian.AppendUint64(nil, uint64(len(part))))
+		fp.Write(part)
+	}
+	return [32]byte(fp.Sum(nil))
+}
 
-// RoundTrip 实现一次传输，不持久化，也不自动重试。写操作建议通过 Journal 提交。
+func (c *Client) Close() error {
+	if c.cluster != nil {
+		return c.cluster.close()
+	}
+	return c.conn.CloseWithError(0, "")
+}
+
+// RoundTrip 不持久化。单地址传输只尝试一次，集群写入遇到失联会按原 Op 先查后重试。
+// 需要持久化和离线停止决定的写操作建议通过 Journal 提交。
 // 传输错误并不表示写入失败，调用期间调用方不得修改 req。
 func (c *Client) RoundTrip(ctx context.Context, req wire.Message) (wire.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return wire.Message{}, err
+	}
+	if c.cluster != nil {
+		return c.cluster.roundTrip(ctx, req)
 	}
 	if !req.Code.IsRequest() {
 		return wire.Message{}, errors.New("tern: not a request")

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Xiaoxusheng/ternseal"
+	"github.com/Xiaoxusheng/ternseal/cluster"
 	"github.com/Xiaoxusheng/ternseal/filetransfer"
 	"github.com/Xiaoxusheng/ternseal/internal/lanpki"
 	"github.com/Xiaoxusheng/ternseal/internal/localpki"
@@ -29,6 +30,9 @@ import (
 const usage = `ternseal [options] command [args]
   demo                   run a temporary QUIC server and client (default)
   init                   initialize a loopback-only demo
+  cluster-init APP1 PEER1 APP2 PEER2 APP3 PEER3
+                         initialize three voters and one client in a new directory
+  cluster-serve          serve an initialized cluster node (n1, n2 or n3)
   init-server            create the server identity and database
   init-client            create a client identity
   fingerprint            show this machine's public certificate and fingerprint
@@ -80,6 +84,7 @@ type options struct {
 	allowCIDR                             string
 	dir, addr, match, format, input, role string
 	groupCommit, files, public, reconnect bool
+	clusterClient                         bool
 	checkpoint                            string
 	maxDB, recoveryMiB                    int64
 	maxReceipts, maxSeals                 uint64
@@ -89,13 +94,14 @@ type options struct {
 func main() {
 	var o options
 	flag.StringVar(&o.dir, "dir", ".tern", "private state directory for one identity")
-	flag.StringVar(&o.addr, "addr", "127.0.0.1:7443", "IP:port, or DNS:port for -public clients")
+	// 单地址的默认值在目录类型确定后才应用，集群禁止任何显式地址覆盖。
+	flag.Func("addr", "IP:port, or DNS:port for -public clients (default 127.0.0.1:7443)", nonemptyOption(&o.addr))
 	flag.StringVar(&o.match, "match", "", "expected version in hex, or new for create-only PUT")
 	flag.StringVar(&o.format, "format", "", "text, json, bytes (default text for PUT, json for CALL)")
 	flag.StringVar(&o.input, "file", "", "read body from file instead of DATA")
 	flag.BoolVar(&o.groupCommit, "group-commit", false, "serve: commit queued operations in one synchronous transaction")
 	flag.StringVar(&o.bindIP, "bind-ip", "", "local UDP source IP for a public client")
-	flag.StringVar(&o.allowCIDR, "allow-cidr", "", "optional public QUIC client source prefix")
+	flag.Func("allow-cidr", "optional public QUIC client source prefix", nonemptyOption(&o.allowCIDR))
 	flag.BoolVar(&o.public, "public", false, "opt in to Internet endpoints with a paired identity")
 	flag.BoolVar(&o.reconnect, "reconnect", false, "reconnect subscribe, chat or watch after transport loss")
 	flag.StringVar(&o.checkpoint, "checkpoint", "", "local name for durable -reconnect subscribe progress")
@@ -110,6 +116,16 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+func nonemptyOption(dst *string) func(string) error {
+	return func(value string) error {
+		if value == "" {
+			return errors.New("expected a non-empty value")
+		}
+		*dst = value
+		return nil
 	}
 }
 
@@ -133,13 +149,33 @@ func run(ctx context.Context, o options, args []string) error {
 	if (o.input != "" || o.format != "") && cmd != "put" && cmd != "call" && cmd != "prepare" && cmd != "invoke" {
 		return errors.New("unexpected body options")
 	}
+	if cmd == "cluster-init" || cmd == "cluster-serve" {
+		return runCluster(ctx, o, cmd, args)
+	}
+	if _, err := os.Lstat(filepath.Join(o.dir, "cluster.json")); err == nil {
+		if err := useClusterClient(&o, cmd); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if o.addr == "" {
+		o.addr = "127.0.0.1:7443"
+	}
 	role, err := readRole(o.dir)
 	if err != nil {
 		return err
 	}
+	if o.clusterClient {
+		if role != "" {
+			return errors.New("cannot mix cluster and paired identities")
+		}
+		role = "client"
+	}
 	o.role = role
-	if err = validateOptions(o, cmd, args); err != nil {
-		return err
+	if !o.clusterClient {
+		if err = validateOptions(o, cmd, args); err != nil {
+			return err
+		}
 	}
 	if err = validateStoreOptions(o, cmd, args); err != nil {
 		return err
@@ -406,6 +442,9 @@ func clientTLS(o options) (*tls.Config, error) {
 }
 
 func dial(ctx context.Context, o options) (*tern.Client, error) {
+	if o.clusterClient {
+		return cluster.Dial(ctx, o.dir, o.public)
+	}
 	cfg, err := clientTLS(o)
 	if err != nil {
 		return nil, err
@@ -457,7 +496,8 @@ func openLimitedStore(o options, clients memberAccess) (*store.Store, error) {
 }
 
 func initialize(dir string) error {
-	for _, name := range []string{"server.db", "client.db", "live.db", "lan-role"} {
+	for _, name := range []string{"server.db", "client.db", "live.db", "lan-role", "cluster.json", "app-ca.crt", "raft.db",
+		filepath.Join("n1", "cluster.json"), filepath.Join("n2", "cluster.json"), filepath.Join("n3", "cluster.json"), filepath.Join("client", "cluster.json")} {
 		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("cannot initialize over %s", name)
 		}

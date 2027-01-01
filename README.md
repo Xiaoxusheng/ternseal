@@ -1,6 +1,6 @@
 # TernSeal 燕鸥封签
 
-[Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[路线图](docs/ROADMAP.md)　[公网试用](docs/PUBLIC.md)　[局域网配对](docs/LAN.md)　[实时通信](docs/LIVE.md)　[文件传输](docs/FILES.md)　[性能报告](docs/PERFORMANCE.md)
+[Apache-2.0](LICENSE)　[协议草案](docs/Tern-1-draft-01.md)　[路线图](docs/ROADMAP.md)　[自动切换](docs/CLUSTER.md)　[公网试用](docs/PUBLIC.md)　[局域网配对](docs/LAN.md)　[实时通信](docs/LIVE.md)　[文件传输](docs/FILES.md)　[性能报告](docs/PERFORMANCE.md)
 
 TernSeal 是用 Go 实现的可靠通信协议，支持内网部署和显式启用的公网试用模式。写入后突然断网，客户端可以用 `CHECK` 查回原始回执。如果决定放弃，`SEAL` 会返回已提交的结果，或阻止尚未执行的请求在稍后生效。
 
@@ -9,6 +9,12 @@ TernSeal 是用 Go 实现的可靠通信协议，支持内网部署和显式启�
 ## 发展方向
 
 1.0 聚焦可靠请求、事务回执、断线恢复和性能优化，以配置变更和任务登记为首批用例。1.1 的双向通信与消息订阅、2.0 的视频流转发已有独立试验模式。各阶段的验收条件见[路线图](docs/ROADMAP.md)。当前仍是协议草案。
+
+## 三节点自动切换
+
+[集群试用指南](docs/CLUSTER.md)提供从零初始化、Go 接入和强制停主演练。普通请求现在可以由三个固定节点共同保存。一个节点离线时，剩余两个节点可以继续确认请求。失去多数时停止对外读写。客户端自动找主，写入结果未知时按原操作号查回执。
+
+集群需使用全新的独立目录。现有单机服务、同步镜像、文件传输和实时流保持原有行为。以下单机性能数据不适用于集群。
 
 ## 性能实测
 

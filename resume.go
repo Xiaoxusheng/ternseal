@@ -93,7 +93,11 @@ func (j *Journal) recover(ctx context.Context, first *Client, id string, fresh b
 			if ctx.Err() != nil {
 				return wire.Message{}, ctx.Err()
 			}
-			redial = true
+			if first.cluster != nil && first.cluster.terminal(err) {
+				return wire.Message{}, err
+			}
+			// 集群切换由同一个 Client 完成，禁止降级为单地址客户端。
+			redial = first.cluster == nil
 		} else if res.Code != wire.Busy && res.Code != wire.Unavailable {
 			return res, nil
 		}

@@ -8,6 +8,9 @@ revoked/
 credentials/
 .change-*
 lan-role
+cluster.json
+snapshots/
+.tern-fsm-*/
 ternseal
 *.pem
 *.p12
