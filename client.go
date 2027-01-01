@@ -24,7 +24,28 @@ type Client struct {
 	cfg     *tls.Config
 }
 
+// 只有全部候选地址都在 QUIC 握手阶段超时，才允许重新建连。
+// TLS 身份、应用拒绝和上下文截止等错误直接返回。
+func handshakeTimedOut(err error) bool {
+	switch e := err.(type) {
+	case *quic.HandshakeTimeoutError, *quic.IdleTimeoutError:
+		return true
+	case interface{ Unwrap() []error }:
+		causes := e.Unwrap()
+		for _, cause := range causes {
+			if !handshakeTimedOut(cause) {
+				return false
+			}
+		}
+		return len(causes) != 0
+	case interface{ Unwrap() error }:
+		return handshakeTimedOut(e.Unwrap())
+	}
+	return false
+}
+
 // Dial 要求 cfg.ServerName 是预配置的 DNS 名，addr 是实际 UDP 地址。
+// 仅在尚未交付连接且握手超时时，沿用调用方的截止时间和本地绑定再拨一次。
 func Dial(ctx context.Context, addr string, cfg *tls.Config) (*Client, error) {
 	if cfg == nil {
 		return nil, errors.New("tern: TLS config required")
@@ -34,6 +55,9 @@ func Dial(ctx context.Context, addr string, cfg *tls.Config) (*Client, error) {
 		return nil, err
 	}
 	conn, err := link.Dial(ctx, addr, tc, quicConfig(false))
+	if ctx.Err() == nil && handshakeTimedOut(err) {
+		conn, err = link.Dial(ctx, addr, tc, quicConfig(false))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("tern dial: %w", err)
 	}

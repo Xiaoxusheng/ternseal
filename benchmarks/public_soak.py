@@ -13,6 +13,55 @@ import time
 import uuid
 
 
+class ProbeError(Exception):
+    """只携带本地定义的错误分类和进程状态，不能将子进程输出写入报告。"""
+
+    def __init__(self, kind, exit_code=0):
+        super().__init__(kind)
+        self.kind = kind
+        self.exit_code = exit_code
+
+
+def command_error(stderr):
+    error = stderr.lower()
+    if any(marker in error for marker in (b"x509:", b"certificate", b"lanpki:", b"fingerprint mismatch")):
+        return "certificate"
+    if b"timeout: handshake did not complete in time" in error:
+        return "handshake_timeout"
+    if b"timeout: no recent network activity" in error:
+        return "handshake_timeout" if b"tern dial:" in error else "idle_timeout"
+    if b"tern dial:" in error:
+        return "dial_failed"
+    return "command_failed"
+
+
+def call(cmd, *op):
+    # 为两轮最长各 10 秒的 QUIC 握手留出余量。脚本每步只启动一次进程，不重发结果未知的写入。
+    try:
+        p = subprocess.run(cmd + list(op), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=25)
+    except subprocess.TimeoutExpired:
+        raise ProbeError("process_timeout", None) from None
+    except OSError:
+        raise ProbeError("launch_failed", None) from None
+    try:
+        value = json.loads(p.stdout)
+    except (ValueError, RecursionError):
+        value = None
+    # CLI 对部分错误既输出 JSON 又以非零状态退出。业务拒绝也可能以零状态退出。
+    code = value.get("code") if isinstance(value, dict) else None
+    if code in ("DENIED", "REJECTED"):
+        raise ProbeError("application_rejected", p.returncode)
+    if code in ("MISSING", "STALE", "UNSEEN", "SEALED", "MALFORMED", "TOO_LARGE", "UNSUPPORTED",
+                "CONFLICT", "BUSY", "UNAVAILABLE", "EARLY", "EXPIRED"):
+        raise ProbeError("application_error", p.returncode)
+    if p.returncode != 0:
+        raise ProbeError(command_error(p.stderr), p.returncode)
+    if not isinstance(code, str):
+        raise ProbeError("invalid_reply")
+    return value
+
+
 def require(ok):
     if not ok:
         raise ValueError("invalid measurement")
@@ -47,6 +96,8 @@ def run(args, mode, count, report):
     worst = 0
     counts = dict(stored=0, reads=0, checks=0, errors=0)
     previous = None
+    # 最多 10001 轮。仅在内存中保留集合，用于识别非相邻轮次的重复值。
+    versions, tickets = set(), set()
 
     def log(status, **fields):
         row = dict(counts, status=status, elapsed_ms=int((time.monotonic() - start) * 1000),
@@ -54,15 +105,6 @@ def run(args, mode, count, report):
         print(json.dumps(row, sort_keys=True), file=report, flush=True)
         os.fsync(report.fileno())
         return row
-
-    def call(*op):
-        # 每个操作都重开 CLI、连接及所需的客户端日志。超时不自动重发写入。
-        p = subprocess.run(cmd + list(op), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=12)
-        require(p.returncode == 0)
-        value = json.loads(p.stdout)
-        require(isinstance(value, dict))
-        return value
 
     log("started", mode=mode, seconds=args.seconds, interval=args.interval, planned=count)
     for i in range(1, count + 1):
@@ -81,31 +123,56 @@ def run(args, mode, count, report):
             return log("aborted", reason="disk_limit")
 
         stage = "put"
+        phase = time.monotonic()
+        diagnostic = {}
         try:
             body = str(i).zfill(1024)
-            saved = call("put", path, body)
-            require(saved["code"] == "STORED" and re.fullmatch("[0-9a-f]{32}", saved["version"])
-                    and re.fullmatch("[0-9a-f]{20}", saved["ticket"]))
+            saved = call(cmd, "put", path, body)
+            if saved["code"] != "STORED":
+                raise ProbeError("unexpected_reply")
+            if not (isinstance(saved.get("version"), str) and re.fullmatch("[0-9a-f]{32}", saved["version"])
+                    and isinstance(saved.get("ticket"), str) and re.fullmatch("[0-9a-f]{20}", saved["ticket"])):
+                raise ProbeError("invalid_reply")
+            if saved["version"] == "0" * 32:
+                raise ProbeError("invalid_reply")
+            if saved["version"] in versions:
+                raise ProbeError("version_mismatch")
+            if saved["ticket"] in tickets:
+                raise ProbeError("ticket_mismatch")
+            versions.add(saved["version"])
+            tickets.add(saved["ticket"])
             counts["stored"] += 1
             stage = "read"
-            current = call("read", path)
-            require(current["code"] == "VALUE" and current["text"] == body
-                    and current["version"] == saved["version"])
+            phase = time.monotonic()
+            current = call(cmd, "read", path)
+            if current["code"] != "VALUE":
+                raise ProbeError("unexpected_reply")
+            if current.get("text") != body:
+                raise ProbeError("payload_mismatch")
+            if current.get("version") != saved["version"]:
+                raise ProbeError("version_mismatch")
             counts["reads"] += 1
             stage = "check"
+            phase = time.monotonic()
             old = previous or saved
-            require(not previous or (previous["version"] != saved["version"]
-                                     and previous["ticket"] != saved["ticket"]))
-            require(call("check", old["ticket"]) == old)
+            checked = call(cmd, "check", old["ticket"])
+            if checked["code"] != old["code"]:
+                raise ProbeError("unexpected_reply")
+            if checked.get("version") != old["version"]:
+                raise ProbeError("version_mismatch")
+            if checked != old:
+                raise ProbeError("receipt_mismatch")
             previous = saved
             counts["checks"] += 1
             stage = "verified"
-        except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
+        except ProbeError as exc:
+            diagnostic = dict(error_kind=exc.kind, exit_code=exc.exit_code,
+                              stage_ms=int((time.monotonic() - phase) * 1000))
             counts["errors"] += 1
         duration = int((time.monotonic() - before) * 1000)
         worst = max(worst, duration)
         log(stage if stage == "verified" else "error", cycle=i, stage=stage,
-            client_bytes=size, duration_ms=duration, start_ms=int((before - start) * 1000))
+            client_bytes=size, duration_ms=duration, start_ms=int((before - start) * 1000), **diagnostic)
         if counts["errors"] >= 5:
             return log("aborted", reason="error_limit")
     return log("failed" if counts["errors"] else "passed", cycles=count, max_cycle_ms=worst)
@@ -115,14 +182,14 @@ def verify(path):
     # 只对完整的零错误报告判为通过。中断、跳号和越过采样间隔均不能拼成一次合格长测。
     def check_counts(row, n):
         require(all(type(row[key]) is int and row[key] == n for key in ("stored", "reads", "checks")))
-        require(row["errors"] == 0)
+        require(type(row["errors"]) is int and row["errors"] == 0 and "error_kind" not in row)
 
     with path.open(encoding="utf8") as report:
         def read():
             line = report.readline(4096)
             require(line.endswith("\n"))
             row = json.loads(line)
-            require(isinstance(row, dict) and type(row["elapsed_ms"]) is int)
+            require(isinstance(row, dict) and type(row["elapsed_ms"]) is int and row["elapsed_ms"] >= 0)
             return row
 
         header = read()
@@ -131,11 +198,11 @@ def verify(path):
         check_counts(header, 0)
         seconds, interval = header["seconds"], header["interval"]
         count = rounds(seconds, interval)
-        require(count == header["planned"])
+        require(type(header["planned"]) is int and count == header["planned"])
         end, worst = header["elapsed_ms"], 0
         for i in range(1, count + 1):
             row = read()
-            require(row["status"] == row["stage"] == "verified" and row["cycle"] == i)
+            require(row["status"] == row["stage"] == "verified" and type(row["cycle"]) is int and row["cycle"] == i)
             check_counts(row, i)
             start, duration = row["start_ms"], row["duration_ms"]
             due = 1000 * min((i - 1) * interval, seconds)
@@ -145,14 +212,27 @@ def verify(path):
             require(0 <= end - start - duration <= 1000)
             worst = max(worst, duration)
         final = read()
-        require(not report.read(1) and final["status"] == "passed" and final["cycles"] == count)
+        require(not report.read(1) and final["status"] == "passed")
+        require(type(final["cycles"]) is int and final["cycles"] == count)
         check_counts(final, count)
-        require(final["max_cycle_ms"] == worst and end <= final["elapsed_ms"] <= (seconds + 120) * 1000)
-        return dict(final, mode=header["mode"], planned_s=seconds, interval_s=interval)
+        require(type(final["max_cycle_ms"]) is int and final["max_cycle_ms"] == worst)
+        require(end <= final["elapsed_ms"] <= (seconds + 120) * 1000)
+        # 仅回显已验证的字段，不把外部报告中的任意附加内容带到终端。
+        summary = {k: final[k] for k in ("stored", "reads", "checks", "errors", "status", "elapsed_ms",
+                                         "cycles", "max_cycle_ms")}
+        if "utc" in final:
+            summary["utc"] = datetime.datetime.fromisoformat(final["utc"]).isoformat()
+        return dict(summary, mode=header["mode"], planned_s=seconds, interval_s=interval)
+
+
+class SafeParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse 的默认错误可能原样回显地址或目录。
+        raise ValueError("invalid arguments")
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = SafeParser(description=__doc__)
     ap.add_argument("--verify", type=Path)
     ap.add_argument("--bin")
     ap.add_argument("--dir", type=Path)
@@ -181,6 +261,6 @@ def main():
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, TypeError, KeyError, OSError) as exc:
+    except (ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
         print(json.dumps({"status": "invalid", "kind": type(exc).__name__}))
         raise SystemExit(2)
