@@ -36,10 +36,11 @@ type Member struct {
 }
 
 type config struct {
-	Version int     `json:"version"`
-	ID      string  `json:"id"`
-	Group   string  `json:"group"`
-	Members members `json:"members"`
+	Version  int     `json:"version"`
+	ID       string  `json:"id"`
+	Group    string  `json:"group"`
+	Members  members `json:"members"`
+	WideArea bool    `json:"wide_area,omitempty"`
 }
 
 // encoding/json 解码到定长数组会静默丢弃多余成员，必须显式验证数量。
@@ -92,18 +93,21 @@ func (c config) validate(public bool) error {
 	return nil
 }
 
-func groupID(dir string, members [3]Member) (string, error) {
+func (c config) groupID(dir string) (string, error) {
 	ca, err := os.ReadFile(filepath.Join(dir, "app-ca.crt"))
 	if err != nil {
 		return "", err
 	}
-	data, err := json.Marshal(members)
+	data, err := json.Marshal(c.Members)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
 	h.Write(ca)
 	h.Write(data)
+	if c.WideArea {
+		h.Write([]byte("/wan-v1"))
+	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
@@ -126,7 +130,7 @@ func loadConfig(dir string, public bool) (config, error) {
 	if err := c.validate(public); err != nil {
 		return c, err
 	}
-	group, err := groupID(dir, c.Members)
+	group, err := c.groupID(dir)
 	if err != nil || group != c.Group {
 		return c, errConfig
 	}
@@ -143,6 +147,12 @@ func (c config) voters() raft.Configuration {
 
 func (c config) raftConfig() *raft.Config {
 	r := raft.DefaultConfig()
+	if c.WideArea {
+		// 高延迟链路需给心跳、投票与新连接握手留出时间。读写仍然依赖多数确认。
+		r.HeartbeatTimeout = 3 * time.Second
+		r.ElectionTimeout = 3 * time.Second
+		r.LeaderLeaseTimeout = 2 * time.Second
+	}
 	r.LocalID = raft.ServerID(c.ID)
 	r.LogOutput = io.Discard
 	r.MaxAppendEntries = 8
@@ -197,8 +207,19 @@ func (c config) seed(dir string) (err error) {
 // Init 仅离线执行一次，生成三个独立的服务端目录和一个客户端目录。
 // root 必须是新路径。初始化失败时不得部署任何不完整的子目录。
 func Init(root string, members [3]Member, public bool) error {
-	c := config{Version: 1, ID: "client", Members: members}
-	if err := c.validate(public); err != nil {
+	return InitWithOptions(root, members, InitOptions{Public: public})
+}
+
+// InitOptions 在离线初始化时统一设置节点和客户端的时间预算。WideArea 不开放公网端口。
+type InitOptions struct {
+	Public   bool
+	WideArea bool
+}
+
+// InitWithOptions 和 Init 一样仅可创建新集群，不能用于修改现有目录。
+func InitWithOptions(root string, members [3]Member, opts InitOptions) error {
+	c := config{Version: 1, ID: "client", Members: members, WideArea: opts.WideArea}
+	if err := c.validate(opts.Public); err != nil {
 		return err
 	}
 	if err := os.Mkdir(root, 0700); err != nil {
@@ -207,7 +228,7 @@ func Init(root string, members [3]Member, public bool) error {
 	if err := clusterpki.Generate(root); err != nil {
 		return err
 	}
-	group, err := groupID(filepath.Join(root, "client"), members)
+	group, err := c.groupID(filepath.Join(root, "client"))
 	if err != nil {
 		return err
 	}
@@ -265,5 +286,5 @@ func Dial(ctx context.Context, dir string, public bool) (*tern.Client, error) {
 	for _, m := range c.Members {
 		apps = append(apps, m.App)
 	}
-	return tern.DialCluster(ctx, apps, cfg)
+	return tern.DialClusterWithOptions(ctx, apps, cfg, tern.ClusterDialOptions{WideArea: c.WideArea})
 }

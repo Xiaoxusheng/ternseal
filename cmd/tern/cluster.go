@@ -58,7 +58,7 @@ func runCluster(ctx context.Context, o options, cmd string, args []string) error
 		for i := range members {
 			members[i] = cluster.Member{App: args[2*i], Peer: args[2*i+1]}
 		}
-		if err := cluster.Init(o.dir, members, o.public); err != nil {
+		if err := cluster.InitWithOptions(o.dir, members, cluster.InitOptions{Public: o.public, WideArea: o.clusterWAN}); err != nil {
 			return err
 		}
 		fmt.Println("Initialized n1, n2, n3 and client. Keep each private directory separate.")

@@ -76,7 +76,11 @@ func Start(dir string, opts Options) (*Node, error) {
 	if n.peers, err = listenPeers(c, peerTLS); err != nil {
 		return nil, err
 	}
-	n.transport = raft.NewNetworkTransport(n.peers, 3, 3*time.Second, io.Discard)
+	transportTimeout := 3 * time.Second
+	if c.WideArea {
+		transportTimeout = 6 * time.Second
+	}
+	n.transport = raft.NewNetworkTransport(n.peers, 3, transportTimeout, io.Discard)
 	if n.raft, err = raft.NewRaft(c.raftConfig(), n.machine, n.db, n.db, snapshots, n.transport); err != nil {
 		return nil, err
 	}

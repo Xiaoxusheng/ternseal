@@ -328,6 +328,44 @@ func TestClusterUncommittedRetry(t *testing.T) {
 	}
 }
 
+func TestWideAreaSlowProbe(t *testing.T) {
+	var probes, writes atomic.Int32
+	r := newClientRing(t, func(r *clientRing, _ int, ctx context.Context, m wire.Message) wire.Message {
+		switch m.Code {
+		case wire.Read:
+			probes.Add(1)
+			select {
+			case <-ctx.Done():
+				return wire.Message{Code: wire.Unavailable}
+			case <-time.After(1300 * time.Millisecond):
+			}
+		case wire.Call:
+			writes.Add(1)
+		}
+		return r.handle(m)
+	})
+	ctx, cancel := context.WithTimeout(r.ctx, 8*time.Second)
+	defer cancel()
+	c, err := DialClusterWithOptions(ctx, r.endpoints, r.tls, ClusterDialOptions{WideArea: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if probes.Load() < 2 || writes.Load() != 0 {
+		t.Fatal("expected only probes during discovery")
+	}
+	got, err := c.RoundTrip(ctx, job(t))
+	expect(t, got, err, wire.Result)
+	if writes.Load() != 1 {
+		t.Fatal("duplicate writes")
+	}
+	short, stop := context.WithTimeout(r.ctx, 100*time.Millisecond)
+	defer stop()
+	if other, err := DialClusterWithOptions(short, r.endpoints, r.tls, ClusterDialOptions{WideArea: true}); other != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("caller deadline lost: %v", err)
+	}
+}
+
 func TestClusterProbeDenied(t *testing.T) {
 	var denied atomic.Bool
 	var writes atomic.Int32

@@ -70,6 +70,9 @@ func TestClusterCLIValidation(t *testing.T) {
 		reject(options{dir: node, public: true, allowCIDR: prefix}, "cluster-serve")
 	}
 	reject(options{dir: node}, "list")
+	reject(options{dir: node, clusterWAN: true}, "cluster-serve")
+	reject(options{dir: client, clusterWAN: true}, "list")
+	reject(options{dir: root, clusterWAN: true}, "demo")
 	for _, cmd := range []string{"serve", "serve-live", "serve-files", "init", "init-client", "demo"} {
 		reject(options{dir: client}, cmd)
 	}

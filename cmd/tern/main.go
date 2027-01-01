@@ -84,7 +84,7 @@ type options struct {
 	allowCIDR                             string
 	dir, addr, match, format, input, role string
 	groupCommit, files, public, reconnect bool
-	clusterClient                         bool
+	clusterClient, clusterWAN             bool
 	checkpoint                            string
 	maxDB, recoveryMiB                    int64
 	maxReceipts, maxSeals                 uint64
@@ -99,6 +99,7 @@ func main() {
 	flag.StringVar(&o.match, "match", "", "expected version in hex, or new for create-only PUT")
 	flag.StringVar(&o.format, "format", "", "text, json, bytes (default text for PUT, json for CALL)")
 	flag.StringVar(&o.input, "file", "", "read body from file instead of DATA")
+	flag.BoolVar(&o.clusterWAN, "cluster-wan", false, "cluster-init: use longer timeouts for high-latency private networks")
 	flag.BoolVar(&o.groupCommit, "group-commit", false, "serve: commit queued operations in one synchronous transaction")
 	flag.StringVar(&o.bindIP, "bind-ip", "", "local UDP source IP for a public client")
 	flag.Func("allow-cidr", "optional public QUIC client source prefix", nonemptyOption(&o.allowCIDR))
@@ -139,6 +140,9 @@ func run(ctx context.Context, o options, args []string) error {
 	}
 	if o.downloadWindow < 0 || o.downloadWindow > 4 {
 		return errors.New("-download-window must be 0..4")
+	}
+	if o.clusterWAN && cmd != "cluster-init" {
+		return errors.New("-cluster-wan only supports cluster-init")
 	}
 	if o.groupCommit && cmd != "serve" && cmd != "serve-files" {
 		return errors.New("-group-commit only supports serve or serve-files")

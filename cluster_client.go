@@ -21,19 +21,30 @@ var errClusterIdentity = errors.New("tern: cluster identity changed")
 
 // 只缓存一个经验证的主节点。切换时只有一个请求负责重新探测，其他请求可独立取消等待。
 type clusterClient struct {
-	addresses []string
-	cfg       *tls.Config
-	scope     [32]byte
-	leader    atomic.Pointer[Client]
-	gate      chan struct{}
-	lifetime  context.Context
-	cancel    context.CancelFunc
+	addresses           []string
+	discovery, exchange time.Duration
+	cfg                 *tls.Config
+	scope               [32]byte
+	leader              atomic.Pointer[Client]
+	gate                chan struct{}
+	lifetime            context.Context
+	cancel              context.CancelFunc
 }
 
 // DialCluster 连接同一写入域的三个固定 IP:port。每个节点必须使用相同的专用信任根、
 // 服务名和主体映射，且仅主节点在多数派确认后才能成功响应 READ /。
 // 发现流程只使用配置中的地址，不接受重定向。替换地址、签发根或客户端证书会改变票号作用域。
 func DialCluster(ctx context.Context, addresses []string, cfg *tls.Config) (*Client, error) {
+	return DialClusterWithOptions(ctx, addresses, cfg, ClusterDialOptions{})
+}
+
+// ClusterDialOptions 控制发现主节点和单次交换的最长等待时间。
+type ClusterDialOptions struct {
+	WideArea bool
+}
+
+// DialClusterWithOptions 在高延迟链路上允许更长的探主和读写时间。调用方截止时间始终优先。
+func DialClusterWithOptions(ctx context.Context, addresses []string, cfg *tls.Config, opts ClusterDialOptions) (*Client, error) {
 	if cfg == nil || cfg.RootCAs == nil {
 		return nil, errors.New("tern: explicit cluster TLS trust required")
 	}
@@ -57,6 +68,10 @@ func DialCluster(ctx context.Context, addresses []string, cfg *tls.Config) (*Cli
 		return nil, errors.New("tern: duplicate cluster endpoint")
 	}
 	g := &clusterClient{addresses: addrs, cfg: cfg.Clone(), gate: make(chan struct{}, 1)}
+	g.discovery, g.exchange = 8*time.Second, 3*time.Second
+	if opts.WideArea {
+		g.discovery, g.exchange = 24*time.Second, 6*time.Second
+	}
 	g.lifetime, g.cancel = context.WithCancel(context.Background())
 	if _, err := g.current(ctx); err != nil {
 		g.close()
@@ -97,17 +112,22 @@ func (g *clusterClient) current(ctx context.Context) (*Client, error) {
 	if g.lifetime.Err() != nil {
 		return nil, net.ErrClosed
 	}
-	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+	probe, cancel := context.WithTimeout(ctx, g.discovery)
 	defer cancel()
 	stop := context.AfterFunc(g.lifetime, cancel)
 	defer stop()
 	target := "cluster/v1\x00" + strings.Join(g.addresses, "\x00")
-	for probe.Err() == nil {
+	for pass := 0; probe.Err() == nil; pass++ {
+		// 首轮快速跳过故障端点，后续给跨区握手和多数派读屏障更长的时间。
+		budget := time.Second
+		if pass > 0 && g.discovery > 8*time.Second {
+			budget = 4 * time.Second
+		}
 		for _, addr := range g.addresses {
 			if probe.Err() != nil {
 				break
 			}
-			attempt, done := context.WithTimeout(probe, time.Second)
+			attempt, done := context.WithTimeout(probe, budget)
 			c, err := Dial(attempt, addr, g.cfg)
 			if err != nil {
 				done()
@@ -156,7 +176,7 @@ func (g *clusterClient) once(ctx context.Context, req wire.Message) (wire.Messag
 	if err != nil {
 		return wire.Message{}, err
 	}
-	attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+	attempt, cancel := context.WithTimeout(ctx, g.exchange)
 	defer cancel()
 	out, err := c.RoundTrip(attempt, req)
 	if (err != nil && ctx.Err() == nil || out.Code == wire.Unavailable) && g.leader.CompareAndSwap(c, nil) {

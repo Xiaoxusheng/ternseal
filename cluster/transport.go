@@ -120,7 +120,11 @@ func (s *peerStream) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		secure := tls.Server(socket, s.cfg)
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		handshake := 2 * time.Second
+		if s.members.WideArea {
+			handshake = 5 * time.Second
+		}
+		_ = conn.SetDeadline(time.Now().Add(handshake))
 		if secure.Handshake() == nil {
 			id := secure.ConnectionState().PeerCertificates[0].Subject.SerialNumber
 			for i, m := range s.members.Members {
